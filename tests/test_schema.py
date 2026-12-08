@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import pickle
 import subprocess
 import sys
 import numpy as np
@@ -149,6 +150,10 @@ def test_mock_workspace_and_attribution(tmp_path):
     assert set(ws) == expected_keys
     assert (ws["cache_val"] / "rel_xy.npy").is_file()
     assert (ws["sehyun_dir"] / "rules.py").is_file()
+    for seed in (0, 1, 2):
+        ckpt = tmp_path / f"runs/e2-p25-s{seed}/checkpoints/best.ckpt"
+        assert ckpt.is_file()
+        assert pickle.loads(ckpt.read_bytes())["arch"] == "TrajModel"
     assert "CC BY-NC-SA 4.0" in AV2_ATTRIBUTION
     for shard_name in ("train-0", "train-1", "train-2", "train-3", "val"):
         shard_dir = ws["cache_root"] / shard_name

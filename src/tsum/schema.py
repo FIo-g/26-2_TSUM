@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import pickle
 from typing import Any
 
 import numpy as np
@@ -400,6 +401,11 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
         [(hardneg_seq_id, "hn_veh", 55, "near_miss", 15.0)],
         columns=HARDNEG_COLS,
     ).to_csv(val_hardneg_csv, index=False)
+
+    for seed in (0, 1, 2):
+        ckpt = root / f"runs/e2-p25-s{seed}/checkpoints/best.ckpt"
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        ckpt.write_bytes(pickle.dumps({"arch": "TrajModel", "seed": seed, "d_model": 192, "state_dict": {}}))
 
     return {
         "cache_val": cache_root / "val",
