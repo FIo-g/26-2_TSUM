@@ -1,0 +1,25 @@
+# Python & environments
+.venv/
+.superpowers/
+*.egg-info/
+build/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Large data, caches, checkpoints, and derived binary artifacts
+*.npy
+*.npz
+*.parquet
+*.ckpt
+*.pkl
+*.txt
+data/
+tsum_data/
+
+# Tracked report tables and figures
+!results/tables/*.csv
+!results/tables/*.md
+!results/figures/*.png
+!results/figures/cases/*.png
