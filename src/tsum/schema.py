@@ -246,7 +246,7 @@ def _build_shard_arrays(
         if shard_name == "val":
             if s_idx == 0:
                 put(0, 0, "cutin_veh", 15.0, _cutin_y(n_steps, t_cross=55))
-                put(0, 1, "encroach_veh", 15.0, _crossed_through_y(n_steps, t_cross=48))
+                put(0, 1, "encroach_veh", 18.0, _crossed_through_y(n_steps, t_cross=48))
             elif s_idx == 1:
                 put(1, 0, "far_veh", 45.0, 0.0)
                 put(1, 1, "hn_veh", 15.0, _crossed_through_y(n_steps, t_cross=55))
@@ -413,7 +413,10 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
         columns=LABEL_COLS,
     ).to_csv(val_labels_csv, index=False)
     pd.DataFrame(
-        [(hardneg_seq_id, "hn_veh", 55, "crossing", 15.0)],
+        [
+            (cutin_seq_id, "encroach_veh", 48, "crossing", 18.0),
+            (hardneg_seq_id, "hn_veh", 55, "crossing", 15.0),
+        ],
         columns=HARDNEG_COLS,
     ).to_csv(val_hardneg_csv, index=False)
 
@@ -920,7 +923,6 @@ import json
 import os
 import sys
 from collections import defaultdict
-import pandas as pd
 
 from common import (InputError, check_columns, normalize_id, parse_alarm, parse_frame,  # noqa: F401
                     parse_id, read_csv)
@@ -940,39 +942,9 @@ EXCLUDE_COLS = ["seq_id", "track_id", "reason"]
 HARDNEG_COLS = ["seq_id", "track_id", "t_cross_idx", "reason"]
 EVENT_TYPES = {"cut_in", "cut_in_ambiguous", "hard_decel"}
 
-_FULL_SCHEMA_MAP = {
-    tuple(LABEL_COLS): ["seq_id", "track_id", "event_type", "t_start_idx", "t_cross_idx", "t_end_idx", "side", "rule_version"],
-    tuple(HARDNEG_COLS): ["seq_id", "track_id", "t_cross_idx", "reason", "x_at_cross"],
-}
-
-
-def _to_dict_rows(rows, cols, name):
-    if rows is None:
-        return None
-    if isinstance(rows, (str, os.PathLike)):
-        return read_csv(rows, cols, name)
-    if isinstance(rows, pd.DataFrame):
-        missing = [c for c in cols if c not in rows.columns]
-        if missing:
-            raise InputError(f"{name}: missing columns {missing}. present: {list(rows.columns)}")
-        return rows.where(pd.notna(rows), None).to_dict("records")
-    items = list(rows)
-    if not items or isinstance(items[0], dict):
-        return items
-    full_cols = _FULL_SCHEMA_MAP.get(tuple(cols))
-    out = []
-    for item in items:
-        if len(item) == len(cols):
-            out.append(dict(zip(cols, item)))
-        elif full_cols is not None and len(item) == len(full_cols):
-            out.append(dict(zip(full_cols, item)))
-        else:
-            raise InputError(f"{name}: tuple row length {len(item)} does not match {len(cols)}")
-    return out
-
 
 def load_labels(rows):
-    rows = _to_dict_rows(rows, LABEL_COLS, "label_rows")
+    rows = list(rows)
     check_columns(rows, LABEL_COLS, "label_rows")
     events = defaultdict(list)
     excluded = set()
@@ -980,7 +952,7 @@ def load_labels(rows):
     for i, r in enumerate(rows, start=2):
         where = f"label_rows row {i}"
         key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
-        et = str(r["event_type"]).strip()
+        et = r["event_type"].strip()
         if et not in EVENT_TYPES:
             raise InputError(f"{where}: unknown event_type ({et!r})")
         if et == "cut_in":
@@ -1003,7 +975,7 @@ def load_labels(rows):
 def load_predictions(rows):
     c = PRED_COLS
     req = list(c.values())
-    rows = _to_dict_rows(rows, req, "pred_rows")
+    rows = list(rows)
     check_columns(rows, req, "pred_rows")
     preds = defaultdict(dict)
     for i, r in enumerate(rows, start=2):
@@ -1017,25 +989,25 @@ def load_predictions(rows):
 
 
 def load_exclusions(rows):
-    rows = _to_dict_rows(rows, EXCLUDE_COLS, "exclude_rows")
+    rows = list(rows)
     check_columns(rows, EXCLUDE_COLS, "exclude_rows")
     out = {}
     for i, r in enumerate(rows, start=2):
         where = f"exclude_rows row {i}"
         key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
-        out.setdefault(key, str(r["reason"] or "").strip() or "unspecified")
+        out.setdefault(key, (r["reason"] or "").strip() or "unspecified")
     return out
 
 
 def load_hard_negatives(rows):
-    rows = _to_dict_rows(rows, HARDNEG_COLS, "hardneg_rows")
+    rows = list(rows)
     check_columns(rows, HARDNEG_COLS, "hardneg_rows")
     out = defaultdict(list)
     for i, r in enumerate(rows, start=2):
         where = f"hardneg_rows row {i}"
         key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
         t = parse_frame(r["t_cross_idx"], where, "t_cross_idx")
-        out[key].append((t - WINDOW, t, str(r["reason"] or "").strip() or "unspecified"))
+        out[key].append((t - WINDOW, t, (r["reason"] or "").strip() or "unspecified"))
     return out
 
 
@@ -1062,12 +1034,10 @@ def safe_div(a, b):
 def evaluate(label_rows, pred_rows, exclude_rows=None, hardneg_rows=None):
     events, ambiguous = load_labels(label_rows)
     preds = load_predictions(pred_rows)
-    excl_list = _to_dict_rows(exclude_rows, EXCLUDE_COLS, "exclude_rows") if exclude_rows is not None else []
-    extra = load_exclusions(excl_list) if excl_list else {}
+    extra = load_exclusions(exclude_rows) if exclude_rows else {}
     excluded = ambiguous | set(extra)
     n_excluded_events = sum(len(evs) for k, evs in events.items() if k in extra and k not in ambiguous)
-    hn_list = _to_dict_rows(hardneg_rows, HARDNEG_COLS, "hardneg_rows") if hardneg_rows is not None else []
-    hard = load_hard_negatives(hn_list) if hn_list else {}
+    hard = load_hard_negatives(hardneg_rows) if hardneg_rows else {}
     n_hard_fp = 0
     hard_fp_by_reason = defaultdict(int)
     reasons = defaultdict(int)
@@ -1182,6 +1152,10 @@ def evaluate(label_rows, pred_rows, exclude_rows=None, hardneg_rows=None):
     return summary, event_rows
 
 
+def fmt(v):
+    return "-" if v is None else f"{v:.3f}"
+
+
 def main():
     args, exclude_paths, hardneg_path = [], [], None
     it = iter(sys.argv[1:])
@@ -1215,6 +1189,15 @@ def main():
     except InputError as e:
         print(f"InputError: {e}")
         sys.exit(2)
+
+    f, e, l = summary["frame"], summary["event"], summary["lead_time_s"]
+    print("[frame] precision=%s recall=%s f1=%s (TP=%d, FP=%d, FN=%d, TN=%d)"
+          % (fmt(f["precision"]), fmt(f["recall"]), fmt(f["f1"]), f["TP"], f["FP"], f["FN"], f["TN"]))
+    print("[event] precision=%s recall=%s (caught=%d/%d, false_alarms=%d)"
+          % (fmt(e["precision"]), fmt(e["recall"]), e["n_detected"], e["n_cut_in_events"],
+             e["n_false_alarm_episodes"]))
+    print("[lead_time_s] mean=%s median=%s (min=%s, max=%s)"
+          % (fmt(l["mean"]), fmt(l["median"]), fmt(l["min"]), fmt(l["max"])))
 
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)

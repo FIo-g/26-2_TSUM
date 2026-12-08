@@ -20,11 +20,12 @@ for RO_DIR in "$HOME/venvs/bevtraj" "$HOME/26-2_PBL" "$HOME/pbl_data"; do
   fi
 done
 
-if [[ ! -d "$VENV_DIR" ]]; then
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+if [[ ! -d "$VENV_REAL" ]]; then
+  mkdir -p "$(dirname "$VENV_REAL")"
+  "$PYTHON_BIN" -m venv "$VENV_REAL"
 fi
 
-"$VENV_DIR/bin/python" -m pip install --upgrade pip setuptools wheel
-"$VENV_DIR/bin/pip" install --index-url "$TORCH_INDEX_URL" torch
-"$VENV_DIR/bin/pip" install -e "$REPO_DIR"
-"$VENV_DIR/bin/python" -c "import tsum.schema, torch, lightgbm, sklearn, pandas, pyarrow; print('tsum env OK:', tsum.schema.__file__)"
+"$VENV_REAL/bin/python" -m pip install --upgrade pip setuptools wheel
+"$VENV_REAL/bin/python" -m pip install --index-url "$TORCH_INDEX_URL" torch
+"$VENV_REAL/bin/python" -m pip install -e "$REPO_DIR"
+"$VENV_REAL/bin/python" -c "import tsum.schema, torch, lightgbm, sklearn, pandas, pyarrow; print('tsum env OK:', tsum.schema.__file__)"

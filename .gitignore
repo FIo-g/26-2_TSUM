@@ -20,7 +20,7 @@ build/
 *.csv
 data/
 tsum_data/
-labels/
+/labels/
 
 # Tracked report tables and figures
 !results/tables/*.csv

@@ -13,22 +13,23 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from tsum.schema import MEMBER_TO_TRACK, TRACK_OWNERSHIP
 
-_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth"})
-_FORBIDDEN_PREFIXES = ("data/", "tsum_data/", "labels/")
+_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth", ".txt"})
 
 
-def _normalize(path: str) -> str:
-    norm = path.strip().replace("\\", "/")
-    if norm.startswith("./"):
-        norm = norm[2:]
-    return norm
+def _normalize_cli(path: str) -> str:
+    norm = path.replace("\\", "/")
+    return norm[2:] if norm.startswith("./") else norm
 
 
 def _is_forbidden(path: str) -> bool:
     p = PurePosixPath(path)
     if p.suffix.lower() in _FORBIDDEN_SUFFIXES:
         return True
-    if any(path == pref[:-1] or path.startswith(pref) for pref in _FORBIDDEN_PREFIXES):
+    if any(part in {"data", "tsum_data"} for part in p.parts):
+        return True
+    if p.parts and p.parts[0] == "labels":
+        return True
+    if len(p.parts) >= 2 and p.parts[0] == "results" and "labels" in p.parts[1:]:
         return True
     return p.suffix.lower() == ".csv" and not path.startswith("results/tables/")
 
@@ -59,7 +60,8 @@ def _git_changed_paths() -> list[str]:
     for raw in proc.stdout.split(b"\x00"):
         if len(raw) < 4:
             continue
-        paths.append(_normalize(raw[3:].decode("utf-8", errors="surrogateescape")))
+        path = raw[3:].decode("utf-8", errors="surrogateescape")
+        paths.append(path[2:] if path.startswith("./") else path)
     return paths
 
 
@@ -75,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown member '{args.member}'. Valid members: {valid}", file=sys.stderr)
         return 1
 
-    paths = [_normalize(p) for p in args.paths] if args.paths is not None else _git_changed_paths()
+    paths = [_normalize_cli(p) for p in args.paths] if args.paths is not None else _git_changed_paths()
     patterns = TRACK_OWNERSHIP[track]
     disallowed = [p for p in paths if not _is_allowed(p, patterns)]
     if disallowed:
