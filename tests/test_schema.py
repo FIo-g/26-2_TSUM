@@ -108,7 +108,7 @@ def test_ownership_guard_cli(tmp_path):
     )
     assert glob_sub_bad.returncode == 1
     dir_ok = subprocess.run(
-        [sys.executable, guard, "--member", "이제원", "--paths", "results/figures/cases/sample.png"],
+        [sys.executable, guard, "--member", "이제원", "--paths", "results/figures/cases/sample.png", "results/figures/cases/labels/plot.png"],
         capture_output=True, text=True,
     )
     assert dir_ok.returncode == 0
@@ -170,12 +170,15 @@ def test_ownership_guard_cli(tmp_path):
     arrow_ok = subprocess.run([sys.executable, guard, "--member", "권세현"], cwd=repo, env=env, capture_output=True, text=True)
     assert arrow_ok.returncode == 0, arrow_ok.stdout + arrow_ok.stderr
 
-    # setup_desktop_env.sh 읽기 전용 경로 보호 가드 검증 (리터럴 ~ 포함)
+    # setup_desktop_env.sh 읽기 전용 경로 보호 가드 검증 (격리된 fake_home + 리터럴 ~ 포함)
     setup_sh = str(root / "scripts/setup_desktop_env.sh")
-    for ro_target in ("~/venvs/bevtraj", "~/26-2_PBL/venv"):
-        ro_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PYTHON_BIN": sys.executable, "TSUM_VENV": ro_target}
-        blocked = subprocess.run(["bash", setup_sh], env=ro_env, capture_output=True, text=True)
-        assert blocked.returncode != 0
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    for ro_target in ("~/venvs/bevtraj", "~/26-2_PBL/venv", "~/pbl_data/sub"):
+        ro_env = {"PATH": os.environ["PATH"], "HOME": str(fake_home), "PYTHON_BIN": sys.executable, "TSUM_VENV": ro_target}
+        blocked = subprocess.run(["bash", setup_sh], cwd=tmp_path, env=ro_env, capture_output=True, text=True)
+        assert blocked.returncode == 1
+        assert "Refusing protected read-only path" in blocked.stderr
 
 
 def test_mock_workspace_and_attribution(tmp_path):

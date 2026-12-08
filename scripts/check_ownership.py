@@ -29,8 +29,6 @@ def _is_forbidden(path: str) -> bool:
         return True
     if p.parts and p.parts[0] == "labels":
         return True
-    if len(p.parts) >= 2 and p.parts[0] == "results" and "labels" in p.parts[1:]:
-        return True
     return p.suffix.lower() == ".csv" and not path.startswith("results/tables/")
 
 
