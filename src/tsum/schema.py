@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import pickle
 from typing import Any
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -405,7 +406,13 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
     for seed in (0, 1, 2):
         ckpt = root / f"runs/e2-p25-s{seed}/checkpoints/best.ckpt"
         ckpt.parent.mkdir(parents=True, exist_ok=True)
-        ckpt.write_bytes(pickle.dumps({"arch": "TrajModel", "seed": seed, "d_model": 192, "state_dict": {}}))
+        with zipfile.ZipFile(ckpt, "w") as zf:
+            zf.writestr(
+                "archive/data.pkl",
+                pickle.dumps({"arch": "TrajModel", "seed": seed, "d_model": 192, "state_dict": {}}, protocol=2),
+            )
+            zf.writestr("archive/version", b"3\n")
+            zf.writestr("archive/byteorder", b"little")
 
     return {
         "cache_val": cache_root / "val",
