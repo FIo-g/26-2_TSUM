@@ -166,20 +166,17 @@ def _cutin_y(t_total: int = 110, t_cross: int = 55) -> np.ndarray:
     return y
 
 
-def _encroach_y(t_total: int = 110) -> np.ndarray:
-    y = np.full(t_total, -2.5, dtype=np.float32)
-    y[:40] = -2.4
-    y[40:48] = np.linspace(-2.4, -1.8, 8, dtype=np.float32)
-    y[48:53] = -1.5  # 5 frames (< STAY_FRAMES) inside ego lane
-    y[53:60] = np.linspace(-1.8, -2.5, 7, dtype=np.float32)
-    return y
-
-
-def _rebound_y(t_total: int = 110) -> np.ndarray:
-    y = np.full(t_total, 2.8, dtype=np.float32)
-    y[:30] = 2.2
-    y[30:56] = np.linspace(2.2, 1.9, 26, dtype=np.float32)
-    y[56:71] = np.linspace(1.9, 2.8, 15, dtype=np.float32)
+def _crossed_through_y(t_total: int = 110, t_cross: int = 55) -> np.ndarray:
+    y = np.full(t_total, 2.4, dtype=np.float32)
+    t_start = max(0, t_cross - 25)
+    y[:t_start] = -2.4
+    if t_cross > t_start:
+        y[t_start:t_cross] = np.linspace(-2.4, -1.8, t_cross - t_start, dtype=np.float32)
+    t_exit = min(t_total - 1, t_cross + 9)
+    if t_exit > t_cross:
+        y[t_cross:t_exit + 1] = np.linspace(-1.4, 2.4, t_exit - t_cross + 1, dtype=np.float32)
+    else:
+        y[t_cross] = -1.4
     return y
 
 
@@ -249,15 +246,15 @@ def _build_shard_arrays(
         if shard_name == "val":
             if s_idx == 0:
                 put(0, 0, "cutin_veh", 15.0, _cutin_y(n_steps, t_cross=55))
-                put(0, 1, "encroach_veh", 18.0, _encroach_y(n_steps))
+                put(0, 1, "encroach_veh", 15.0, _crossed_through_y(n_steps, t_cross=48))
             elif s_idx == 1:
                 put(1, 0, "far_veh", 45.0, 0.0)
-                put(1, 1, "hn_veh", 15.0, _rebound_y(n_steps))
+                put(1, 1, "hn_veh", 15.0, _crossed_through_y(n_steps, t_cross=55))
             else:
                 put(s_idx, 0, f"curve_veh_{s_idx}", 20.0, -3.5)
         elif shard_name == "train-0" and s_idx == 0:
             put(0, 0, "cutin_veh", 15.0, _cutin_y(n_steps, t_cross=55))
-            put(0, 1, "hn_veh", 15.0, _encroach_y(n_steps))
+            put(0, 1, "hn_veh", 15.0, _crossed_through_y(n_steps, t_cross=55))
         elif shard_name == "train-3" and s_idx == 0:
             put(0, 0, "early_cutin_veh", 15.0, _cutin_y(n_steps, t_cross=35))
             put(0, 1, "cutin_veh", 15.0, _cutin_y(n_steps, t_cross=55))
@@ -317,8 +314,21 @@ def _write_av2_scenario(
             })
         )
     pd.concat(frames, ignore_index=True).to_parquet(scen_dir / f"scenario_{seq_id}.parquet", index=False)
-    centerline = [[float(x), 0.0] for x in range(-20, 260, 5)]
-    map_data = {"lane_segments": {"ego_lane": {"centerline": centerline, "width": LANE_WIDTH}}}
+    xs = range(-45, 260, 5)
+    map_data = {
+        "lane_segments": {
+            "ego_lane": {
+                "id": "ego_lane",
+                "lane_type": "VEHICLE",
+                "is_intersection": False,
+                "centerline": [{"x": float(x), "y": 0.0} for x in xs],
+                "left_lane_boundary": [{"x": float(x), "y": 1.75} for x in xs],
+                "right_lane_boundary": [{"x": float(x), "y": -1.75} for x in xs],
+                "successors": [],
+                "predecessors": [],
+            }
+        }
+    }
     (scen_dir / f"log_map_archive_{seq_id}.json").write_text(json.dumps(map_data), encoding="utf-8")
 
 
@@ -336,7 +346,11 @@ def _write_sehyun_mock(sehyun_dir: Path) -> None:
 
 
 def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
-    """Build an isolated synthetic workspace with shards, AV2 scenarios, labels, and sehyun_1130 mocks."""
+    """Build an isolated synthetic workspace with shards, AV2 scenarios, labels, and sehyun_1130 mocks.
+
+    Note: `.ckpt` files under `runs/e2-p25-s{0,1,2}/checkpoints/best.ckpt` are offline
+    `torch.load`-readable ZIP metadata placeholders without tensor weights.
+    """
     root = Path(root)
     n_seq = max(int(n_seqs), 2)
     cache_root = root / "cache"
@@ -374,15 +388,15 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
 
     pd.DataFrame(
         [
-            ("0000_0000", "cutin_veh", "cut_in", 30, 55, 70, "left", "v0.3.1"),
-            ("3000_0000", "early_cutin_veh", "cut_in", 10, 35, 50, "left", "v0.3.1"),
-            ("3000_0000", "cutin_veh", "cut_in", 30, 55, 70, "left", "v0.3.1"),
+            ("0000_0000", "cutin_veh", "cut_in", 30, 55, 55, "left", "v0.3.1"),
+            ("3000_0000", "early_cutin_veh", "cut_in", 10, 35, 35, "left", "v0.3.1"),
+            ("3000_0000", "cutin_veh", "cut_in", 30, 55, 55, "left", "v0.3.1"),
         ],
         columns=LABEL_COLS,
     ).to_csv(labels_train_dir / "labels_v0.3.1.csv", index=False)
 
     pd.DataFrame(
-        [("0000_0000", "hn_veh", 50, "lane_encroachment", 15.0)],
+        [("0000_0000", "hn_veh", 55, "crossing", 15.0)],
         columns=HARDNEG_COLS,
     ).to_csv(labels_train_dir / "hard_negatives.csv", index=False)
 
@@ -395,22 +409,35 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
     val_hardneg_csv = sehyun_dir / "어려운음성목록.csv"
     _write_sehyun_mock(sehyun_dir)
     pd.DataFrame(
-        [(cutin_seq_id, "cutin_veh", "cut_in", 30, 55, 70, "left", "v0.3.1")],
+        [(cutin_seq_id, "cutin_veh", "cut_in", 30, 55, 55, "left", "v0.3.1")],
         columns=LABEL_COLS,
     ).to_csv(val_labels_csv, index=False)
     pd.DataFrame(
-        [(hardneg_seq_id, "hn_veh", 55, "near_miss", 15.0)],
+        [(hardneg_seq_id, "hn_veh", 55, "crossing", 15.0)],
         columns=HARDNEG_COLS,
     ).to_csv(val_hardneg_csv, index=False)
 
     for seed in (0, 1, 2):
         ckpt = root / f"runs/e2-p25-s{seed}/checkpoints/best.ckpt"
         ckpt.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(ckpt, "w") as zf:
-            zf.writestr(
-                "archive/data.pkl",
-                pickle.dumps({"arch": "TrajModel", "seed": seed, "d_model": 192, "state_dict": {}}, protocol=2),
-            )
+        payload = {
+            "arch": "TrajModel",
+            "seed": seed,
+            "d_model": 192,
+            "pytorch-lightning_version": "2.0.0",
+            "epoch": 0,
+            "global_step": 0,
+            "hyper_parameters": {
+                "cfg": {
+                    "window": {"obs_steps": OBS_STEPS, "pred_steps": PRED_STEPS},
+                    "frozen": {"cv_fit_steps": 10},
+                    "model": {"d_model": 192},
+                }
+            },
+            "state_dict": {},
+        }
+        with zipfile.ZipFile(ckpt, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("archive/data.pkl", pickle.dumps(payload, protocol=2))
             zf.writestr("archive/version", b"3\n")
             zf.writestr("archive/byteorder", b"little")
 
@@ -427,377 +454,777 @@ def make_mock_workspace(root: Path, n_seqs: int = 8) -> dict[str, Path]:
     }
 
 
-_MOCK_COMMON_PY = '''"""Mock sehyun_1130 common constants."""
-HZ = 10.0
-DEFAULT_W = 3.5
-LANE_WIDTH = 3.5
-LABEL_FRAMES = 25
-STAY_FRAMES = 10
-X_MIN = 0.0
-X_MAX = 30.0
-Y_ABS = 8.0
-RULE_VERSION = "v0.3.1"
+_MOCK_COMMON_PY = r'''"""Mock sehyun_1130 common parsing and validation helpers."""
+import csv
+import math
+import re
+
+
+class InputError(ValueError):
+    """Input validation error."""
+
+
+FRAME_MIN, FRAME_MAX = 0, 109
+_INT_WITH_ZERO_DECIMALS = re.compile(r"^(-?\d+)(?:\.0+)?$")
+_ALARM = re.compile(r"^([01])(?:\.0+)?$")
+
+
+def read_csv(path, required, name):
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        missing = [c for c in required if c not in fields]
+        if missing:
+            raise InputError(f"{name}: missing columns {missing}. present: {fields}")
+        return list(reader)
+
+
+def check_columns(rows, required, name):
+    if rows:
+        missing = [c for c in required if c not in rows[0]]
+        if missing:
+            raise InputError(f"{name}: missing columns {missing}. present: {list(rows[0].keys())}")
+    for i, r in enumerate(rows, start=2):
+        empty = [c for c in required if r.get(c) is None]
+        if empty:
+            raise InputError(f"{name} row {i}: missing values for {empty}")
+
+
+def parse_id(value, where, name):
+    s = "" if value is None else str(value).strip()
+    if not s:
+        raise InputError(f"{where}: {name} is empty")
+    m = _INT_WITH_ZERO_DECIMALS.match(s)
+    return m.group(1) if m else s
+
+
+def normalize_id(value):
+    s = str(value).strip()
+    m = _INT_WITH_ZERO_DECIMALS.match(s)
+    return m.group(1) if m else s
+
+
+def parse_frame(value, where, name="timestep"):
+    s = "" if value is None else str(value).strip()
+    m = _INT_WITH_ZERO_DECIMALS.match(s)
+    if not m:
+        raise InputError(f"{where}: {name} must be int ({value!r})")
+    t = int(m.group(1))
+    if not FRAME_MIN <= t <= FRAME_MAX:
+        raise InputError(f"{where}: {name} out of range [{FRAME_MIN}, {FRAME_MAX}] ({t})")
+    return t
+
+
+def parse_float(value, where, name):
+    try:
+        f = float(str(value).strip())
+    except (TypeError, ValueError):
+        raise InputError(f"{where}: {name} is not float ({value!r})")
+    if not math.isfinite(f):
+        raise InputError(f"{where}: {name} is non-finite ({value!r})")
+    return f
+
+
+def parse_alarm(value, where):
+    s = "" if value is None else str(value).strip()
+    m = _ALARM.match(s)
+    if not m:
+        raise InputError(f"{where}: alarm must be 0 or 1 ({value!r})")
+    return int(m.group(1))
 '''
 
-_MOCK_RULES_PY = '''"""Offline sehyun_1130 compatible rule alarm and labeler."""
+_MOCK_RULES_PY = r'''"""Offline sehyun_1130 compatible cut-in rule labeler and alarm function."""
+from __future__ import annotations
+
 import numpy as np
 
-DEFAULT_W = 3.5
-X_MIN = 0.0
-X_MAX = 30.0
-LABEL_FRAMES = 25
-STAY_FRAMES = 10
 RULE_VERSION = "v0.3.1"
 
+FPS = 10
+LABEL_FRAMES = 25
+STAY_FRAMES = 10
+MAX_GAP = 4
+X_MIN, X_MAX = 0.0, 30.0
+DEFAULT_W = 3.5
+T_CROSS_MIN, T_CROSS_MAX = 25, 99
+EGO_LC_MARGIN = 20
+MAX_D_STEP = 0.8
+MIN_LATERAL = 0.5
+MIN_SPEED = 1.0
+MAX_CROSS_ANGLE = np.deg2rad(45)
+Y_MAX = 8.0
+W_MAX = 4.4
+EXCLUDE_INTERSECTION = False
+EPS = 1e-6
 
-def alarm_from_prediction(past_xy, future_xy, w: float = DEFAULT_W, horizon: int = LABEL_FRAMES) -> int:
-    past = np.asarray(past_xy, dtype=np.float64)
-    fut = np.asarray(future_xy, dtype=np.float64)
-    xy = np.vstack([past, fut[:horizon]])
-    x, y = xy[:, 0], xy[:, 1]
-    valid = np.isfinite(x) & np.isfinite(y)
-    hw = w / 2.0
-    obs = len(past)
-    for t in range(max(1, obs - 1), len(xy)):
-        if not valid[t] or not (X_MIN <= x[t] <= X_MAX) or abs(y[t]) > hw:
+
+def _max_missing_run(valid: np.ndarray) -> int:
+    run = best = 0
+    for v in valid:
+        run = 0 if v else run + 1
+        best = max(best, run)
+    return best
+
+
+def find_crossings(d: np.ndarray, w: np.ndarray) -> list[int]:
+    valid = np.isfinite(d) & np.isfinite(w)
+    idx = np.flatnonzero(valid)
+    out = []
+    for a, b in zip(idx[:-1], idx[1:]):
+        if b - a - 1 > MAX_GAP:
             continue
-        prev_valid = np.flatnonzero(valid[:t])
-        if prev_valid.size == 0 or not (abs(y[prev_valid]) > hw).any():
+        if abs(d[a]) > w[a] / 2 and abs(d[b]) <= w[b] / 2:
+            out.append(int(b))
+    return out
+
+
+def classify_crossing(x, d, w, t, n_before=LABEL_FRAMES, n_after=STAY_FRAMES, lat=None):
+    n = len(d)
+    lo, hi = t - n_before, t + n_after
+    if lo < 0 or hi >= n:
+        return None, None, "window_out_of_range"
+    valid = np.isfinite(d) & np.isfinite(w)
+    if _max_missing_run(valid[lo:hi + 1]) > MAX_GAP:
+        return None, None, "track_gap"
+
+    win = np.arange(lo, hi + 1)
+    win = win[valid[win]]
+    if len(win) > 1 and np.max(np.abs(np.diff(d[win])) / np.diff(win)) > MAX_D_STEP + EPS:
+        return None, None, "lane_reference_jump"
+
+    before = np.arange(lo, t)
+    before = before[valid[before]]
+    if len(before) == 0:
+        return None, None, "window_out_of_range"
+    side_sign = np.sign(d[before[-1]])
+    side = "left" if side_sign > 0 else "right"
+
+    ad, hw = np.abs(d[before]), w[before] / 2
+    if not (np.all(ad > hw) and np.all(ad < 3 * hw) and np.all(np.sign(d[before]) == side_sign)):
+        return None, side, "not_from_adjacent_lane"
+    lv = d if lat is None else lat
+    if not (np.isfinite(lv[before[0]]) and np.isfinite(lv[t])) or side_sign * (lv[before[0]] - lv[t]) < MIN_LATERAL - EPS:
+        return None, side, "no_lateral_motion"
+
+    if not (np.isfinite(x[t]) and X_MIN <= x[t] <= X_MAX):
+        return None, side, "out_of_x_range"
+
+    after = np.arange(t, hi + 1)
+    after = after[valid[after]]
+    if np.all(np.abs(d[after]) <= w[after] / 2):
+        return "cut_in", side, "ok"
+    if np.any((np.abs(d[after]) > w[after] / 2) & (np.sign(d[after]) == -side_sign)):
+        return None, side, "crossed_through"
+    return "cut_in_ambiguous", side, "left_within_1s"
+
+
+def label_track(x, d, w, ego_lane_change=None, opposite=None, speed=None, angle=None, y=None, inter=None, lat=None):
+    events, rejected = [], []
+    for t in find_crossings(d, w):
+        if not (T_CROSS_MIN <= t <= T_CROSS_MAX):
+            rejected.append((t, "t_cross_out_of_range"))
             continue
-        # Last valid point before entering must be outside lane boundary
-        if abs(y[prev_valid[-1]]) <= hw:
+        if ego_lane_change is not None and np.any(ego_lane_change[t:t + STAY_FRAMES + 1]):
+            rejected.append((t, "ego_lane_change"))
             continue
-        tail = xy[t:min(len(xy), t + STAY_FRAMES)]
-        tail_v = valid[t:min(len(xy), t + STAY_FRAMES)]
-        if tail_v.any() and (np.abs(tail[tail_v, 1]) <= hw).all():
+        if opposite is not None and opposite[t]:
+            rejected.append((t, "opposite_direction"))
+            continue
+        if angle is not None and np.isfinite(angle[t]) and angle[t] > MAX_CROSS_ANGLE:
+            rejected.append((t, "crossing_traffic"))
+            continue
+        if speed is not None and np.isfinite(speed[t]) and speed[t] < MIN_SPEED:
+            rejected.append((t, "stationary"))
+            continue
+        if Y_MAX is not None and y is not None and np.isfinite(y[t]) and abs(y[t]) > Y_MAX + EPS:
+            rejected.append((t, "far_sideways"))
+            continue
+        if W_MAX is not None and np.isfinite(w[t]) and w[t] > W_MAX + EPS:
+            rejected.append((t, "lane_too_wide"))
+            continue
+        if EXCLUDE_INTERSECTION and inter is not None and inter[t]:
+            rejected.append((t, "in_intersection"))
+            continue
+        ev, side, reason = classify_crossing(x, d, w, t, lat=lat)
+        if ev is None:
+            rejected.append((t, reason))
+        else:
+            events.append((ev, t, side))
+    return events, rejected
+
+
+def alarm_from_prediction(past_xy, future_xy, w=DEFAULT_W, horizon=LABEL_FRAMES):
+    xy = np.vstack([np.asarray(past_xy, float), np.asarray(future_xy, float)])
+    x, d = xy[:, 0], xy[:, 1]
+    ww = np.full(len(d), float(w))
+    now = len(past_xy) - 1
+    for t in find_crossings(d, ww):
+        if t < now or t - now > horizon:
+            continue
+        n_before = min(LABEL_FRAMES, t)
+        n_after = min(STAY_FRAMES, len(d) - 1 - t)
+        ev, _, _ = classify_crossing(x, d, ww, t, n_before=n_before, n_after=n_after)
+        if ev == "cut_in":
             return 1
     return 0
-
-
-def label_track(
-    d,
-    w=None,
-    x=None,
-    y=None,
-    valid=None,
-    speed=None,
-    angle=None,
-    ego_lane_change=None,
-    track_id: str = "",
-    seq_id: str = "",
-    object_category: int = 2,
-    **_kwargs,
-) -> dict:
-    d_arr = np.asarray(d, dtype=np.float64)
-    n = len(d_arr)
-    w_arr = np.full(n, DEFAULT_W, dtype=np.float64) if w is None else np.asarray(w, dtype=np.float64)
-    v_arr = np.isfinite(d_arr) if valid is None else (np.asarray(valid, dtype=bool) & np.isfinite(d_arr))
-    x_arr = np.full(n, 15.0, dtype=np.float64) if x is None else np.asarray(x, dtype=np.float64)
-    hw = w_arr / 2.0
-    events, rejected = [], []
-
-    t = 1
-    while t < n:
-        if v_arr[t] and v_arr[t - 1] and abs(d_arr[t]) <= hw[t] and abs(d_arr[t - 1]) > hw[t - 1]:
-            t_cross = t
-            t_start = max(0, t_cross - LABEL_FRAMES)
-            out_idx = next((k for k in range(t_cross + 1, n) if not v_arr[k] or abs(d_arr[k]) > hw[k]), n)
-            stay_len = out_idx - t_cross
-            x_cross = float(x_arr[t_cross])
-            ang_ok = True if angle is None else abs(float(np.asarray(angle)[t_cross])) <= (np.pi / 4)
-            spd_ok = True if speed is None else float(np.asarray(speed)[t_cross]) >= 1.0
-            ego_ok = True if ego_lane_change is None else not bool(np.asarray(ego_lane_change)[t_cross])
-            if stay_len >= STAY_FRAMES and X_MIN <= x_cross <= X_MAX and ang_ok and spd_ok and ego_ok:
-                events.append({
-                    "seq_id": seq_id,
-                    "track_id": track_id,
-                    "event_type": "cut_in",
-                    "t_start_idx": t_start,
-                    "t_cross_idx": t_cross,
-                    "t_end_idx": min(n - 1, out_idx - 1),
-                    "side": "left" if d_arr[t_cross - 1] > 0 else "right",
-                    "rule_version": RULE_VERSION,
-                    "object_category": int(object_category),
-                })
-                t = out_idx
-                continue
-            crossed_through = out_idx < n and v_arr[out_idx] and (d_arr[t_cross - 1] * d_arr[out_idx] < 0)
-            reason = "crossing_traffic" if (not ang_ok or crossed_through) else "left_within_1s"
-            rejected.append({
-                "seq_id": seq_id,
-                "track_id": track_id,
-                "t_cross_idx": t_cross,
-                "reason": reason,
-                "x_at_cross": x_cross,
-            })
-            t = max(t + 1, out_idx)
-            continue
-        t += 1
-    return {"events": events, "rejected": rejected}
 '''
 
-_MOCK_AV2_LANES_PY = '''"""Offline sehyun_1130 compatible lane-corridor projection."""
+_MOCK_AV2_LANES_PY = r'''"""Offline sehyun_1130 compatible lane-corridor projection."""
+from __future__ import annotations
+
 import json
-from pathlib import Path
 import numpy as np
+
+BACK_M, AHEAD_M = 40.0, 60.0
+MAX_HEADING_DIFF = np.deg2rad(60)
+
+
+def _poly(pts):
+    return np.array([[p["x"], p["y"]] for p in pts], float)
+
+
+def _seglen(a):
+    return float(np.sum(np.linalg.norm(np.diff(a, axis=0), axis=1))) if len(a) > 1 else 0.0
+
+
+def _point_in_poly(p, poly):
+    x, y = p
+    xs, ys = poly[:, 0], poly[:, 1]
+    xs2, ys2 = np.roll(xs, -1), np.roll(ys, -1)
+    cond = (ys > y) != (ys2 > y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xint = xs + (y - ys) * (xs2 - xs) / (ys2 - ys)
+    return bool(np.sum(cond & (x < xint)) % 2)
+
+
+def _dist_to_polyline(p, line):
+    a, b = line[:-1], line[1:]
+    ab = b - a
+    L2 = np.sum(ab * ab, axis=1)
+    L2[L2 == 0] = 1e-9
+    u = np.clip(np.sum((p - a) * ab, axis=1) / L2, 0, 1)
+    proj = a + u[:, None] * ab
+    return float(np.min(np.linalg.norm(p - proj, axis=1)))
 
 
 class LaneMap:
-    def __init__(self, path: str | Path):
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        self.lane_segments = data.get("lane_segments", {})
-
-
-def ego_segments(ego_pose: np.ndarray) -> np.ndarray:
-    pose = np.asarray(ego_pose, dtype=np.float64)
-    return pose[:, :2]
-
-
-def corridor(lane_map: LaneMap, ego_pose: np.ndarray) -> dict:
-    segs = list(lane_map.lane_segments.values())
-    if segs:
-        pts = np.asarray(segs[0]["centerline"], dtype=np.float64)
-        width = float(segs[0].get("width", 3.5))
-    else:
-        pts = ego_segments(ego_pose)
-        width = 3.5
-    return {"centerline": pts, "width": width}
-
-
-def project(xy: np.ndarray, corr: dict) -> tuple[np.ndarray, ...]:
-    pts = np.asarray(xy, dtype=np.float64)
-    line = corr["centerline"]
-    n = len(pts)
-    d = np.empty(n, dtype=np.float64)
-    s_raw = np.empty(n, dtype=np.float64)
-    tang = np.empty(n, dtype=np.float64)
-    seg_vecs = line[1:] - line[:-1]
-    seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
-    cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
-
-    for i, (px, py) in enumerate(pts):
-        best_dist2 = np.inf
-        best_d, best_s, best_t = 0.0, 0.0, 0.0
-        for j, (vx, vy) in enumerate(seg_vecs):
-            l2 = vx * vx + vy * vy
-            if l2 <= 1e-12:
+    def __init__(self, path):
+        with open(path, encoding="utf-8") as f:
+            m = json.load(f)
+        self.segs = {}
+        for s in m["lane_segments"].values():
+            if s.get("lane_type") not in ("VEHICLE", "BUS"):
                 continue
-            dx, dy = px - line[j, 0], py - line[j, 1]
-            u = float(np.clip((dx * vx + dy * vy) / l2, 0.0, 1.0))
-            qx, qy = line[j, 0] + u * vx, line[j, 1] + u * vy
-            dist2 = (px - qx) ** 2 + (py - qy) ** 2
-            if dist2 < best_dist2:
-                best_dist2 = dist2
-                L = seg_lens[j]
-                best_d = (vx * (py - qy) - vy * (px - qx)) / L
-                best_s = cum_s[j] + u * L
-                best_t = float(np.arctan2(vy, vx))
-        d[i], s_raw[i], tang[i] = best_d, best_s, best_t
+            c, lb, rb = _poly(s["centerline"]), _poly(s["left_lane_boundary"]), _poly(s["right_lane_boundary"])
+            hl = np.array([_dist_to_polyline(p, lb) for p in c])
+            hr = np.array([_dist_to_polyline(p, rb) for p in c])
+            self.segs[s["id"]] = dict(
+                id=s["id"], center=c, left=lb, right=rb, width=hl + hr, hl=hl, hr=hr,
+                inter=bool(s.get("is_intersection", False)),
+                poly=np.vstack([lb, rb[::-1]]),
+                succ=[i for i in s["successors"]], pred=[i for i in s["predecessors"]],
+                lnb=s.get("left_neighbor_id"), rnb=s.get("right_neighbor_id"),
+            )
 
-    w = np.full(n, corr["width"], dtype=np.float64)
-    on_inter = np.zeros(n, dtype=bool)
+    def _heading_diff(self, sid, p, heading):
+        c = self.segs[sid]["center"]
+        k = int(np.argmin(np.linalg.norm(c - p, axis=1)))
+        k = min(k, len(c) - 2)
+        v = c[k + 1] - c[k]
+        diff = np.arctan2(v[1], v[0]) - heading
+        return abs((diff + np.pi) % (2 * np.pi) - np.pi)
+
+    def candidates(self, p, heading):
+        out = []
+        for sid, s in self.segs.items():
+            if _point_in_poly(p, s["poly"]) and self._heading_diff(sid, p, heading) < MAX_HEADING_DIFF:
+                out.append(sid)
+        return out
+
+    def ego_segments(self, ego_xy, ego_h):
+        seq, prev = [], None
+        for p, h in zip(ego_xy, ego_h):
+            cand = self.candidates(p, h)
+            if not cand:
+                seq.append(None)
+                continue
+            if prev in cand:
+                cur = prev
+            else:
+                nxt = [c for c in cand if prev is not None and c in self.segs[prev]["succ"]]
+                cur = nxt[0] if nxt else min(cand, key=lambda c: self._heading_diff(c, p, h))
+            seq.append(cur)
+            prev = cur
+        return seq
+
+    def corridor(self, sid, visited):
+        def pick(opts):
+            opts = [o for o in opts if o in self.segs]
+            if not opts:
+                return None
+            hit = [o for o in opts if o in visited]
+            return hit[0] if hit else opts[0]
+
+        chain, L = [sid], 0.0
+        cur = sid
+        while L < BACK_M:
+            nxt = pick(self.segs[cur]["pred"])
+            if nxt is None or nxt in chain:
+                break
+            chain.insert(0, nxt)
+            L += _seglen(self.segs[nxt]["center"])
+            cur = nxt
+        cur, L = sid, 0.0
+        while L < AHEAD_M:
+            nxt = pick(self.segs[cur]["succ"])
+            if nxt is None or nxt in chain:
+                break
+            chain.append(nxt)
+            L += _seglen(self.segs[nxt]["center"])
+            cur = nxt
+        pts, hl, hr, inter = [], [], [], []
+        for i, c in enumerate(chain):
+            s = self.segs[c]
+            k = 0 if i == 0 else 1
+            if k:
+                hl[-1][-1] = min(hl[-1][-1], s["hl"][0])
+                hr[-1][-1] = min(hr[-1][-1], s["hr"][0])
+            pts.append(s["center"][k:])
+            hl.append(s["hl"][k:].copy())
+            hr.append(s["hr"][k:].copy())
+            inter.append(np.full(len(s["center"]) - k, s["inter"]))
+        return np.vstack(pts), np.concatenate(hl), np.concatenate(hr), np.concatenate(inter)
+
+
+def project(points, line, hl, hr, inter=None):
+    a, b = line[:-1], line[1:]
+    ab = b - a
+    L2 = np.sum(ab * ab, axis=1)
+    L2[L2 == 0] = 1e-9
+    seg_len = np.sqrt(L2)
+    n = len(points)
+    d = np.full(n, np.nan)
+    w = np.full(n, np.nan)
+    tang = np.full(n, np.nan)
+    on_inter = np.zeros(n, bool)
+    s_raw = np.full(n, np.nan)
+    for i, p in enumerate(points):
+        u = np.sum((p - a) * ab, axis=1) / L2
+        uc = np.clip(u, 0, 1)
+        proj = a + uc[:, None] * ab
+        dist = np.linalg.norm(p - proj, axis=1)
+        k = int(np.argmin(dist))
+        if (k == 0 and u[k] < 0) or (k == len(a) - 1 and u[k] > 1):
+            continue
+        tv = ab[k] / seg_len[k]
+        if uc[k] >= 1 and k + 1 < len(ab):
+            tv = tv + ab[k + 1] / seg_len[k + 1]
+        elif uc[k] <= 0 and k > 0:
+            tv = tv + ab[k - 1] / seg_len[k - 1]
+        v = p - proj[k]
+        cross = tv[0] * v[1] - tv[1] * v[0]
+        l_k = hl[k] + (hl[k + 1] - hl[k]) * uc[k]
+        r_k = hr[k] + (hr[k + 1] - hr[k]) * uc[k]
+        s_raw[i] = np.sign(cross) * dist[k]
+        d[i] = s_raw[i] - (l_k - r_k) / 2
+        w[i] = l_k + r_k
+        tang[i] = np.arctan2(ab[k, 1], ab[k, 0])
+        if inter is not None:
+            on_inter[i] = bool(inter[k + 1])
     return d, w, tang, on_inter, s_raw
 '''
 
-_MOCK_BASELINE_PY = '''"""Offline sehyun_1130 compatible rule baseline."""
-VEL_WINDOW = 5
-HZ = 10.0
+_MOCK_BASELINE_PY = r'''"""Offline sehyun_1130 compatible rule baseline."""
+import csv
+import sys
+from collections import defaultdict
+
+from common import InputError, check_columns, parse_float, parse_frame, parse_id, read_csv
+
+TRACK_COLS = ["seq_id", "track_id", "timestep", "x", "y"]
+
 LANE_WIDTH = 3.5
 MAX_AHEAD = 30.0
-MIN_V_LAT = 0.3
 HORIZON_S = 2.5
+MIN_V_LAT = 0.2
+VEL_WINDOW = 5
+HZ = 10.0
 EPS = 1e-9
 
 
-def judge(x: float, y: float, v_lat: float | None):
-    if v_lat is None or not (0.0 <= x <= MAX_AHEAD):
+def approach_speed(y_prev, y_now, dt):
+    side = 1.0 if y_now > 0 else -1.0
+    return side * (y_prev - y_now) / dt
+
+
+def judge(x, y, v_lat, w=LANE_WIDTH):
+    in_adjacent = (w / 2) < abs(y) < 1.5 * w
+    ahead = 0.0 <= x <= MAX_AHEAD
+    if not (in_adjacent and ahead) or v_lat is None or v_lat < MIN_V_LAT - EPS:
         return 0, None
-    ay = abs(y)
-    if not (LANE_WIDTH / 2.0 < ay < 1.5 * LANE_WIDTH):
-        return 0, None
-    if v_lat < MIN_V_LAT - EPS:
-        return 0, None
-    ttc = (ay - LANE_WIDTH / 2.0) / v_lat
-    return (1, ttc) if ttc <= HORIZON_S + EPS else (0, None)
-'''
-
-_MOCK_METRICS_PY = '''"""Offline sehyun_1130 compatible evaluator and CLI."""
-import argparse
-import json
-from pathlib import Path
-import numpy as np
-import pandas as pd
-
-HZ = 10.0
+    time_to_boundary = (abs(y) - w / 2) / v_lat
+    alarm = 1 if time_to_boundary <= HORIZON_S + EPS else 0
+    return alarm, time_to_boundary
 
 
-def _to_df(rows, cols):
-    if rows is None:
-        return pd.DataFrame(columns=cols)
-    if isinstance(rows, (str, Path)):
-        return pd.read_csv(rows)
-    if isinstance(rows, pd.DataFrame):
-        return rows.copy()
-    rows_list = list(rows)
-    return pd.DataFrame(rows_list, columns=cols if not rows_list else None)
+def run(rows):
+    check_columns(rows, TRACK_COLS, "track_rows")
+    tracks = defaultdict(dict)
+    for i, r in enumerate(rows, start=2):
+        where = f"track_rows row {i}"
+        key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
+        t = parse_frame(r["timestep"], where, "timestep")
+        if t in tracks[key]:
+            raise InputError(f"{where}: duplicate (seq_id={key[0]}, track_id={key[1]}, timestep={t})")
+        tracks[key][t] = (parse_float(r["x"], where, "x"), parse_float(r["y"], where, "y"))
 
-
-def evaluate(label_rows, pred_rows, exclude_rows=None, hardneg_rows=None) -> dict:
-    labels = _to_df(label_rows, ["seq_id", "track_id", "event_type", "t_start_idx", "t_cross_idx"])
-    preds = _to_df(pred_rows, ["seq_id", "track_id", "timestep", "alarm"])
-    excludes = _to_df(exclude_rows, ["seq_id", "track_id"])
-    hardnegs = _to_df(hardneg_rows, ["seq_id", "track_id", "reason"])
-
-    excl_pairs = set(zip(excludes["seq_id"].astype(str), excludes["track_id"].astype(str))) if len(excludes) else set()
-    if len(labels):
-        labels = labels[labels["event_type"] == "cut_in"].copy()
-        keep = [
-            (str(s), str(t)) not in excl_pairs
-            for s, t in zip(labels["seq_id"], labels["track_id"])
-        ]
-        labels = labels[keep]
-    if len(preds):
-        keep_p = [
-            (str(s), str(t)) not in excl_pairs
-            for s, t in zip(preds["seq_id"], preds["track_id"])
-        ]
-        preds = preds[keep_p].copy()
-    if len(hardnegs):
-        keep_h = [
-            (str(s), str(t)) not in excl_pairs
-            for s, t in zip(hardnegs["seq_id"], hardnegs["track_id"])
-        ]
-        hardnegs = hardnegs[keep_h].copy()
-
-    events_by_pair: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
-    pos_frames: set[tuple[str, str, int]] = set()
-    for idx, row in labels.reset_index(drop=True).iterrows():
-        key = (str(row["seq_id"]), str(row["track_id"]))
-        ts, tc = int(row["t_start_idx"]), int(row["t_cross_idx"])
-        events_by_pair.setdefault(key, []).append((idx, ts, tc))
-        for tt in range(ts, tc + 1):
-            pos_frames.add((key[0], key[1], tt))
-
-    episodes = []
-    if len(preds):
-        pos_preds = preds[preds["alarm"].astype(int) == 1].sort_values(["seq_id", "track_id", "timestep"])
-        for (seq_id, track_id), grp in pos_preds.groupby(["seq_id", "track_id"], sort=False):
-            ts_list = grp["timestep"].astype(int).tolist()
-            start = prev = ts_list[0]
-            for tt in ts_list[1:]:
-                if tt == prev + 1:
-                    prev = tt
-                else:
-                    episodes.append((str(seq_id), str(track_id), start, prev))
-                    start = prev = tt
-            episodes.append((str(seq_id), str(track_id), start, prev))
-
-    caught_events: dict[int, float] = {}
-    n_true_ep = 0
-    false_ep_pairs: list[tuple[str, str]] = []
-    for seq_id, track_id, ep_start, ep_end in episodes:
-        matched = False
-        for ev_idx, ts, tc in events_by_pair.get((seq_id, track_id), []):
-            if ep_end >= ts and ep_start <= tc:
-                matched = True
-                lead = max(0.0, (tc - max(ep_start, ts)) / HZ)
-                if ev_idx not in caught_events:
-                    caught_events[ev_idx] = lead
-        if matched:
-            n_true_ep += 1
-        else:
-            false_ep_pairs.append((seq_id, track_id))
-
-    n_events = int(len(labels))
-    n_ep = len(episodes)
-    n_false_ep = n_ep - n_true_ep
-    recall = float(len(caught_events) / n_events) if n_events else 0.0
-    precision = float(n_true_ep / n_ep) if n_ep else 0.0
-    f1 = float(2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-
-    # Frame-level metrics
-    tp = fp = fn = tn = 0
-    for row in preds.itertuples(index=False):
-        is_pos = (str(row.seq_id), str(row.track_id), int(row.timestep)) in pos_frames
-        al = int(row.alarm) == 1
-        if is_pos and al:
-            tp += 1
-        elif not is_pos and al:
-            fp += 1
-        elif is_pos and not al:
-            fn += 1
-        else:
-            tn += 1
-    f_prec = float(tp / (tp + fp)) if (tp + fp) else 0.0
-    f_rec = float(tp / (tp + fn)) if (tp + fn) else 0.0
-    f_f1 = float(2 * f_prec * f_rec / (f_prec + f_rec)) if (f_prec + f_rec) > 0 else 0.0
-
-    leads = list(caught_events.values())
-    lead_stats = {
-        "mean": float(np.mean(leads)) if leads else None,
-        "median": float(np.median(leads)) if leads else None,
-        "min": float(np.min(leads)) if leads else None,
-        "max": float(np.max(leads)) if leads else None,
-        "count": len(leads),
-    }
-
-    hn_map: dict[tuple[str, str], str] = {}
-    if len(hardnegs):
-        for row in hardnegs.itertuples(index=False):
-            hn_map[(str(row.seq_id), str(row.track_id))] = str(getattr(row, "reason", "hard_neg"))
-    by_reason: dict[str, int] = {}
-    hn_fp = 0
-    for pair in false_ep_pairs:
-        if pair in hn_map:
-            hn_fp += 1
-            r = hn_map[pair]
-            by_reason[r] = by_reason.get(r, 0) + 1
-
-    return {
-        "event": {
-            "n_cut_in_events": n_events,
-            "n_alarm_episodes": n_ep,
-            "n_true_alarm_episodes": n_true_ep,
-            "n_false_alarm_episodes": n_false_ep,
-            "recall": recall,
-            "precision": precision,
-            "f1": f1,
-        },
-        "frame": {
-            "TP": tp,
-            "FP": fp,
-            "FN": fn,
-            "TN": tn,
-            "precision": f_prec,
-            "recall": f_rec,
-            "f1": f_f1,
-        },
-        "lead_time_s": lead_stats,
-        "hard_negatives": {
-            "n_false_alarm_episodes_on_hard_negatives": hn_fp,
-            "by_reason": by_reason,
-        },
-    }
+    out = []
+    for (seq_id, track_id), by_t in tracks.items():
+        for t in sorted(by_t):
+            x, y = by_t[t]
+            prev = by_t.get(t - VEL_WINDOW)
+            v_lat = None if prev is None else approach_speed(prev[1], y, VEL_WINDOW / HZ)
+            alarm, score = judge(x, y, v_lat)
+            out.append({
+                "seq_id": seq_id,
+                "track_id": track_id,
+                "timestep": t,
+                "alarm": alarm,
+                "score": "" if score is None else round(score, 3),
+            })
+    return out
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("labels_csv")
-    parser.add_argument("alarm_csv")
-    parser.add_argument("out_dir")
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--hard-negatives", dest="hard_negatives", default=None)
-    args = parser.parse_args()
+    if len(sys.argv) != 3:
+        sys.exit(1)
+    src, dst = sys.argv[1], sys.argv[2]
+    try:
+        out = run(read_csv(src, TRACK_COLS, "track_rows"))
+    except InputError as e:
+        print(f"InputError: {e}")
+        sys.exit(2)
+    with open(dst, "w", newline="", encoding="utf-8") as f:
+        wr = csv.DictWriter(f, fieldnames=["seq_id", "track_id", "timestep", "alarm", "score"])
+        wr.writeheader()
+        wr.writerows(out)
 
-    labels = pd.read_csv(args.labels_csv)
-    preds = pd.read_csv(args.alarm_csv)
-    excl = pd.concat([pd.read_csv(p) for p in args.exclude], ignore_index=True) if args.exclude else None
-    hn = pd.read_csv(args.hard_negatives) if args.hard_negatives else None
-    result = evaluate(labels, preds, excl, hn)
 
-    out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "metrics.json").write_text(json.dumps(result, indent=2) + "\\n", encoding="utf-8")
+if __name__ == "__main__":
+    main()
+'''
+
+_MOCK_METRICS_PY = r'''"""Offline sehyun_1130 compatible evaluator and CLI."""
+import csv
+import json
+import os
+import sys
+from collections import defaultdict
+import pandas as pd
+
+from common import (InputError, check_columns, normalize_id, parse_alarm, parse_frame,  # noqa: F401
+                    parse_id, read_csv)
+
+HZ = 10.0
+WINDOW = 25
+
+PRED_COLS = {
+    "seq_id": "seq_id",
+    "track_id": "track_id",
+    "timestep": "timestep",
+    "alarm": "alarm",
+}
+
+LABEL_COLS = ["seq_id", "track_id", "event_type", "t_start_idx", "t_cross_idx"]
+EXCLUDE_COLS = ["seq_id", "track_id", "reason"]
+HARDNEG_COLS = ["seq_id", "track_id", "t_cross_idx", "reason"]
+EVENT_TYPES = {"cut_in", "cut_in_ambiguous", "hard_decel"}
+
+_FULL_SCHEMA_MAP = {
+    tuple(LABEL_COLS): ["seq_id", "track_id", "event_type", "t_start_idx", "t_cross_idx", "t_end_idx", "side", "rule_version"],
+    tuple(HARDNEG_COLS): ["seq_id", "track_id", "t_cross_idx", "reason", "x_at_cross"],
+}
+
+
+def _to_dict_rows(rows, cols, name):
+    if rows is None:
+        return None
+    if isinstance(rows, (str, os.PathLike)):
+        return read_csv(rows, cols, name)
+    if isinstance(rows, pd.DataFrame):
+        missing = [c for c in cols if c not in rows.columns]
+        if missing:
+            raise InputError(f"{name}: missing columns {missing}. present: {list(rows.columns)}")
+        return rows.where(pd.notna(rows), None).to_dict("records")
+    items = list(rows)
+    if not items or isinstance(items[0], dict):
+        return items
+    full_cols = _FULL_SCHEMA_MAP.get(tuple(cols))
+    out = []
+    for item in items:
+        if len(item) == len(cols):
+            out.append(dict(zip(cols, item)))
+        elif full_cols is not None and len(item) == len(full_cols):
+            out.append(dict(zip(full_cols, item)))
+        else:
+            raise InputError(f"{name}: tuple row length {len(item)} does not match {len(cols)}")
+    return out
+
+
+def load_labels(rows):
+    rows = _to_dict_rows(rows, LABEL_COLS, "label_rows")
+    check_columns(rows, LABEL_COLS, "label_rows")
+    events = defaultdict(list)
+    excluded = set()
+    seen = set()
+    for i, r in enumerate(rows, start=2):
+        where = f"label_rows row {i}"
+        key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
+        et = str(r["event_type"]).strip()
+        if et not in EVENT_TYPES:
+            raise InputError(f"{where}: unknown event_type ({et!r})")
+        if et == "cut_in":
+            t_start = parse_frame(r["t_start_idx"], where, "t_start_idx")
+            t_cross = parse_frame(r["t_cross_idx"], where, "t_cross_idx")
+            if t_start != t_cross - WINDOW or t_start < 0:
+                raise InputError(
+                    f"{where}: t_start_idx must equal t_cross_idx - {WINDOW} and >= 0 "
+                    f"(t_start_idx={t_start}, t_cross_idx={t_cross})"
+                )
+            if (key, t_cross) in seen:
+                raise InputError(f"{where}: duplicate cut_in label ({key}, {t_cross})")
+            seen.add((key, t_cross))
+            events[key].append({"t_start": t_start, "t_cross": t_cross})
+        elif et == "cut_in_ambiguous":
+            excluded.add(key)
+    return events, excluded
+
+
+def load_predictions(rows):
+    c = PRED_COLS
+    req = list(c.values())
+    rows = _to_dict_rows(rows, req, "pred_rows")
+    check_columns(rows, req, "pred_rows")
+    preds = defaultdict(dict)
+    for i, r in enumerate(rows, start=2):
+        where = f"pred_rows row {i}"
+        key = (parse_id(r[c["seq_id"]], where, "seq_id"), parse_id(r[c["track_id"]], where, "track_id"))
+        t = parse_frame(r[c["timestep"]], where, "timestep")
+        if t in preds[key]:
+            raise InputError(f"{where}: duplicate prediction ({key}, {t})")
+        preds[key][t] = parse_alarm(r[c["alarm"]], where)
+    return preds
+
+
+def load_exclusions(rows):
+    rows = _to_dict_rows(rows, EXCLUDE_COLS, "exclude_rows")
+    check_columns(rows, EXCLUDE_COLS, "exclude_rows")
+    out = {}
+    for i, r in enumerate(rows, start=2):
+        where = f"exclude_rows row {i}"
+        key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
+        out.setdefault(key, str(r["reason"] or "").strip() or "unspecified")
+    return out
+
+
+def load_hard_negatives(rows):
+    rows = _to_dict_rows(rows, HARDNEG_COLS, "hardneg_rows")
+    check_columns(rows, HARDNEG_COLS, "hardneg_rows")
+    out = defaultdict(list)
+    for i, r in enumerate(rows, start=2):
+        where = f"hardneg_rows row {i}"
+        key = (parse_id(r["seq_id"], where, "seq_id"), parse_id(r["track_id"], where, "track_id"))
+        t = parse_frame(r["t_cross_idx"], where, "t_cross_idx")
+        out[key].append((t - WINDOW, t, str(r["reason"] or "").strip() or "unspecified"))
+    return out
+
+
+def alarm_episodes(frames):
+    eps = []
+    start = prev = None
+    for t in sorted(frames):
+        if frames[t] == 1:
+            if start is not None and t == prev + 1:
+                prev = t
+            else:
+                if start is not None:
+                    eps.append((start, prev))
+                start = prev = t
+    if start is not None:
+        eps.append((start, prev))
+    return eps
+
+
+def safe_div(a, b):
+    return a / b if b else None
+
+
+def evaluate(label_rows, pred_rows, exclude_rows=None, hardneg_rows=None):
+    events, ambiguous = load_labels(label_rows)
+    preds = load_predictions(pred_rows)
+    excl_list = _to_dict_rows(exclude_rows, EXCLUDE_COLS, "exclude_rows") if exclude_rows is not None else []
+    extra = load_exclusions(excl_list) if excl_list else {}
+    excluded = ambiguous | set(extra)
+    n_excluded_events = sum(len(evs) for k, evs in events.items() if k in extra and k not in ambiguous)
+    hn_list = _to_dict_rows(hardneg_rows, HARDNEG_COLS, "hardneg_rows") if hardneg_rows is not None else []
+    hard = load_hard_negatives(hn_list) if hn_list else {}
+    n_hard_fp = 0
+    hard_fp_by_reason = defaultdict(int)
+    reasons = defaultdict(int)
+    for k, why in extra.items():
+        if k not in ambiguous:
+            reasons[why] += 1
+
+    tp = fp = fn = tn = 0
+    n_ep = n_ep_true = 0
+    event_rows = []
+
+    for key, frames in preds.items():
+        if key in excluded:
+            continue
+        evs = events.get(key, [])
+
+        def in_window(t):
+            return any(e["t_start"] <= t <= e["t_cross"] for e in evs)
+
+        for t, a in frames.items():
+            gt = in_window(t)
+            if a and gt:
+                tp += 1
+            elif a and not gt:
+                fp += 1
+            elif not a and gt:
+                fn += 1
+            else:
+                tn += 1
+
+        for s, e in alarm_episodes(frames):
+            n_ep += 1
+            if any(s <= ev["t_cross"] and e >= ev["t_start"] for ev in evs):
+                n_ep_true += 1
+            else:
+                hit = [why for hs, he, why in hard.get(key, []) if s <= he and e >= hs]
+                if hit:
+                    n_hard_fp += 1
+                    hard_fp_by_reason[sorted(hit)[0]] += 1
+
+        for ev in evs:
+            hits = [t for t, a in frames.items() if a and ev["t_start"] <= t <= ev["t_cross"]]
+            first = min(hits) if hits else None
+            event_rows.append({
+                "seq_id": key[0],
+                "track_id": key[1],
+                "t_start_idx": ev["t_start"],
+                "t_cross_idx": ev["t_cross"],
+                "detected": 1 if hits else 0,
+                "first_alarm_idx": "" if first is None else first,
+                "lead_time_s": "" if first is None else round((ev["t_cross"] - first) / HZ, 2),
+            })
+
+    for key, evs in events.items():
+        if key in preds or key in excluded:
+            continue
+        for ev in evs:
+            event_rows.append({
+                "seq_id": key[0],
+                "track_id": key[1],
+                "t_start_idx": ev["t_start"],
+                "t_cross_idx": ev["t_cross"],
+                "detected": 0,
+                "first_alarm_idx": "",
+                "lead_time_s": "",
+            })
+
+    precision = safe_div(tp, tp + fp)
+    recall = safe_div(tp, tp + fn)
+    f1 = safe_div(2 * tp, 2 * tp + fp + fn)
+
+    n_events = len(event_rows)
+    n_detected = sum(r["detected"] for r in event_rows)
+    leads = sorted(r["lead_time_s"] for r in event_rows if r["detected"])
+    ev_precision = safe_div(n_ep_true, n_ep)
+    ev_recall = safe_div(n_detected, n_events)
+
+    summary = {
+        "frame": {
+            "TP": tp, "FP": fp, "FN": fn, "TN": tn,
+            "precision": precision, "recall": recall, "f1": f1,
+        },
+        "event": {
+            "n_cut_in_events": n_events,
+            "n_detected": n_detected,
+            "recall": ev_recall,
+            "n_alarm_episodes": n_ep,
+            "n_true_alarm_episodes": n_ep_true,
+            "n_false_alarm_episodes": n_ep - n_ep_true,
+            "precision": ev_precision,
+        },
+        "lead_time_s": {
+            "mean": safe_div(sum(leads), len(leads)),
+            "median": (leads[len(leads) // 2] if len(leads) % 2
+                       else (leads[len(leads) // 2 - 1] + leads[len(leads) // 2]) / 2) if leads else None,
+            "min": leads[0] if leads else None,
+            "max": leads[-1] if leads else None,
+        },
+        "n_excluded_ambiguous_tracks": len(ambiguous),
+        "hard_negatives": {
+            "listed_tracks": len(hard),
+            "n_false_alarm_episodes_on_hard_negatives": n_hard_fp,
+            "by_reason": dict(sorted(hard_fp_by_reason.items())),
+            "share_of_false_alarms": safe_div(n_hard_fp, n_ep - n_ep_true),
+        } if hard else None,
+        "excluded_by_list": {
+            "n_tracks": len(set(extra) - ambiguous),
+            "n_cut_in_events": n_excluded_events,
+            "tracks_by_reason": dict(sorted(reasons.items())),
+        },
+    }
+    return summary, event_rows
+
+
+def main():
+    args, exclude_paths, hardneg_path = [], [], None
+    it = iter(sys.argv[1:])
+    for a in it:
+        if a in ("--exclude", "--hard-negatives"):
+            p = next(it, None)
+            if p is None:
+                print(f"{a} requires a path")
+                sys.exit(1)
+            if a == "--exclude":
+                exclude_paths.append(p)
+            else:
+                hardneg_path = p
+        else:
+            args.append(a)
+    if len(args) not in (2, 3):
+        sys.exit(1)
+    label_path, pred_path = args[0], args[1]
+    out_dir = args[2] if len(args) == 3 else None
+
+    try:
+        exclude_rows = []
+        for p in exclude_paths:
+            exclude_rows += read_csv(p, EXCLUDE_COLS, "exclude_rows")
+        summary, event_rows = evaluate(
+            read_csv(label_path, LABEL_COLS, "label_rows"),
+            read_csv(pred_path, list(PRED_COLS.values()), "pred_rows"),
+            exclude_rows or None,
+            read_csv(hardneg_path, HARDNEG_COLS, "hardneg_rows") if hardneg_path else None,
+        )
+    except InputError as e:
+        print(f"InputError: {e}")
+        sys.exit(2)
+
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as fp:
+            json.dump(summary, fp, ensure_ascii=False, indent=2)
+        with open(os.path.join(out_dir, "events.csv"), "w", newline="", encoding="utf-8") as fp:
+            wr = csv.DictWriter(fp, fieldnames=["seq_id", "track_id", "t_start_idx", "t_cross_idx",
+                                                "detected", "first_alarm_idx", "lead_time_s"])
+            wr.writeheader()
+            wr.writerows(event_rows)
 
 
 if __name__ == "__main__":

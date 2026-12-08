@@ -47,9 +47,8 @@ def test_agent_gates_require_identity_and_zero_pr_sync():
     agents_path = root / "AGENTS.md"
     claude_path = root / "CLAUDE.md"
     assert not agents_path.is_symlink() and not claude_path.is_symlink()
+    assert agents_path.read_bytes() == claude_path.read_bytes()
     agents = agents_path.read_text(encoding="utf-8")
-    claude = claude_path.read_text(encoding="utf-8")
-    assert agents.encode("utf-8") == claude.encode("utf-8")
     assert "현재 작업 중인 팀원이 누구인가요?" in agents
     assert "권세현 / 김영진 / 김태형 / 오준수 / 이제원" in agents
     assert "git pull --rebase origin main" in agents
@@ -103,18 +102,29 @@ def test_ownership_guard_cli(tmp_path):
         capture_output=True, text=True,
     )
     assert glob_ok.returncode == 0
+    glob_sub_bad = subprocess.run(
+        [sys.executable, guard, "--member", "권세현", "--paths", "results/tables/error_archive/junk.csv"],
+        capture_output=True, text=True,
+    )
+    assert glob_sub_bad.returncode == 1
     dir_ok = subprocess.run(
         [sys.executable, guard, "--member", "이제원", "--paths", "results/figures/cases/sample.png"],
         capture_output=True, text=True,
     )
     assert dir_ok.returncode == 0
+    for forbidden in ("results/figures/cases/cache.npy", "labels/train.csv", "results/figures/cases/junk.csv"):
+        forb_res = subprocess.run(
+            [sys.executable, guard, "--member", "이제원", "--paths", forbidden],
+            capture_output=True, text=True,
+        )
+        assert forb_res.returncode == 1, forbidden
     unknown = subprocess.run(
         [sys.executable, guard, "--member", "홍길동", "--paths", "AGENTS.md"],
         capture_output=True, text=True,
     )
     assert unknown.returncode == 1
 
-    # git status --porcelain 모드 및 rename 검사
+    # git status -z --no-renames 모드, " -> " 포함 파일명, .gitignore 검증
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
@@ -125,20 +135,29 @@ def test_ownership_guard_cli(tmp_path):
     (repo / "src/tsum/models/m5_lgbm.py").write_text("# m5\n", encoding="utf-8")
     subprocess.run(["git", "add", ".gitignore", "src/tsum/models/m5_lgbm.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    # Track 4가 자기 파일 수정 + .gitignore 대상 파일 존재 -> 통과
+    # .gitignore: labels/*.csv 차단, results/tables/*.csv 추적 허용
+    assert subprocess.run(["git", "check-ignore", "-q", "labels/train_labels_v0.3.1.csv"], cwd=repo).returncode == 0
+    assert subprocess.run(["git", "check-ignore", "-q", "results/tables/error_summary.csv"], cwd=repo).returncode == 1
+
+    env = {"PYTHONPATH": str(root / "src"), "PATH": os.environ["PATH"]}
     (repo / "src/tsum/models/m5_lgbm.py").write_text("# m5 updated\n", encoding="utf-8")
     (repo / "ignored.npy").write_text("x", encoding="utf-8")
-    env = {"PYTHONPATH": str(root / "src"), "PATH": os.environ["PATH"]}
-    git_ok = subprocess.run(
-        [sys.executable, guard, "--member", "오준수"], cwd=repo, env=env, capture_output=True, text=True,
-    )
-    assert git_ok.returncode == 0, git_ok.stdout + git_ok.stderr
-    # 타 트랙 파일로 rename 시 차단
+    assert subprocess.run([sys.executable, guard, "--member", "오준수"], cwd=repo, env=env, capture_output=True).returncode == 0
     subprocess.run(["git", "mv", "src/tsum/models/m5_lgbm.py", "src/tsum/models/m4_rule.py"], cwd=repo, check=True)
-    git_bad = subprocess.run(
-        [sys.executable, guard, "--member", "오준수"], cwd=repo, env=env, capture_output=True, text=True,
-    )
-    assert git_bad.returncode == 1
+    assert subprocess.run([sys.executable, guard, "--member", "오준수"], cwd=repo, env=env, capture_output=True).returncode == 1
+    subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo, check=True, capture_output=True)
+    # " -> " 포함 파일명도 Track 1 소유 글롭으로 정상 통과해야 한다
+    (repo / "results/tables").mkdir(parents=True)
+    (repo / "results/tables/error_a -> b.csv").write_text("x\n", encoding="utf-8")
+    arrow_ok = subprocess.run([sys.executable, guard, "--member", "권세현"], cwd=repo, env=env, capture_output=True, text=True)
+    assert arrow_ok.returncode == 0, arrow_ok.stdout + arrow_ok.stderr
+
+    # setup_desktop_env.sh 읽기 전용 경로 보호 가드 검증
+    setup_sh = str(root / "scripts/setup_desktop_env.sh")
+    for ro_target in ("~/venvs/bevtraj", "~/26-2_PBL/venv"):
+        ro_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PYTHON_BIN": sys.executable, "TSUM_VENV": ro_target}
+        blocked = subprocess.run(["bash", setup_sh], env=ro_env, capture_output=True, text=True)
+        assert blocked.returncode != 0
 
 
 def test_mock_workspace_and_attribution(tmp_path):
@@ -157,28 +176,75 @@ def test_mock_workspace_and_attribution(tmp_path):
         assert zipfile.is_zipfile(ckpt)
         with zipfile.ZipFile(ckpt) as zf:
             assert {"archive/data.pkl", "archive/version", "archive/byteorder"}.issubset(zf.namelist())
-            assert pickle.loads(zf.read("archive/data.pkl"))["arch"] == "TrajModel"
+            meta = pickle.loads(zf.read("archive/data.pkl"))
+            assert meta["arch"] == "TrajModel" and "pytorch-lightning_version" in meta
     assert "CC BY-NC-SA 4.0" in AV2_ATTRIBUTION
     for shard_name in ("train-0", "train-1", "train-2", "train-3", "val"):
         shard_dir = ws["cache_root"] / shard_name
-        assert (shard_dir / "rel_xy.npy").is_file()
-        assert (shard_dir / "ego_pose.npy").is_file()
-        assert (shard_dir / "seq_ids.parquet").is_file()
-        assert (shard_dir / "track_ids.parquet").is_file()
-        assert (shard_dir / "meta.json").is_file()
+        for fn in ("rel_xy.npy", "ego_pose.npy", "seq_ids.parquet", "track_ids.parquet", "meta.json"):
+            assert (shard_dir / fn).is_file()
 
-    # sehyun_dir 호환 rules.alarm_from_prediction 및 metrics.py CLI 검증
+    val_lbl = pd.read_csv(ws["val_labels_csv"])
+    assert (val_lbl["t_end_idx"] == val_lbl["t_cross_idx"]).all()
+    train_lbl = pd.read_csv(ws["labels_train_dir"] / "labels_v0.3.1.csv")
+    assert (train_lbl["t_end_idx"] == train_lbl["t_cross_idx"]).all()
+
+    # sehyun_dir 실제 API 호환 검증
+    sehyun_mods = ("common", "av2_lanes", "rules", "baseline", "metrics")
     sys.path.insert(0, str(ws["sehyun_dir"]))
     try:
+        import av2_lanes  # type: ignore
+        import baseline  # type: ignore
+        import metrics  # type: ignore
         import rules  # type: ignore
+
+        sid = ws["cutin_seq_id"]
+        df = pd.read_parquet(ws["av2_val"] / sid / f"scenario_{sid}.parquet")
+        av = df[df["track_id"] == "AV"].sort_values("timestep")
+        ego_xy = av[["position_x", "position_y"]].to_numpy()
+        ego_h = av["heading"].to_numpy()
+        lm = av2_lanes.LaneMap(ws["av2_val"] / sid / f"log_map_archive_{sid}.json")
+        sids = lm.ego_segments(ego_xy, ego_h)
+        line, hl, hr, inter = lm.corridor(sids[0], set(sids))
+        _, _, _, _, s_probe = av2_lanes.project(np.array([[10.0, 2.0], [10.0, -2.0]]), line, hl, hr, inter)
+        assert np.allclose(s_probe, [2.0, -2.0])
+
+        for tid, exp_ev, exp_rej in (("cutin_veh", 1, []), ("encroach_veh", 0, [(48, "crossed_through")])):
+            sub = df[df["track_id"] == tid].sort_values("timestep")
+            pts = sub[["position_x", "position_y"]].to_numpy()
+            d, w, _, _, _ = av2_lanes.project(pts, line, hl, hr, inter)
+            events, rejected = rules.label_track(pts[:, 0] - ego_xy[:, 0], d, w)
+            assert len(events) == exp_ev and rejected == exp_rej
 
         past_cut = np.column_stack([np.full(20, 15.0), np.linspace(3.4, 2.2, 20)])
         fut_cut = np.column_stack([np.full(30, 15.0), np.linspace(2.1, 0.2, 30)])
         assert rules.alarm_from_prediction(past_cut, fut_cut) == 1
-        fut_stay_out = np.column_stack([np.full(30, 15.0), np.full(30, -3.5)])
-        assert rules.alarm_from_prediction(past_cut, fut_stay_out) == 0
+        past_cross = np.column_stack([np.full(20, 15.0), np.linspace(-2.4, -1.8, 20)])
+        fut_cross = np.column_stack([np.full(30, 15.0), np.concatenate([np.linspace(-1.4, 2.4, 10), np.full(20, 2.4)])])
+        assert rules.alarm_from_prediction(past_cross, fut_cross) == 0
+
+        assert baseline.MIN_V_LAT == 0.2
+        assert baseline.judge(15.0, 2.5, 1.0)[0] == 1
+
+        # metrics.evaluate: 2-tuple 반환, 무경고 precision is None, hardneg 구간 검사, tuple 입력
+        lbl_tuples = [(ws["cutin_seq_id"], "cutin_veh", "cut_in", 30, 55)]
+        hn_tuples = [(ws["hardneg_seq_id"], "hn_veh", 55, "crossing")]
+        empty_sum, empty_evs = metrics.evaluate(
+            lbl_tuples, [(ws["cutin_seq_id"], "cutin_veh", 45, 0)], hardneg_rows=hn_tuples
+        )
+        assert empty_sum["event"]["precision"] is None and empty_sum["event"]["n_detected"] == 0 and len(empty_evs) == 1
+        in_sum, _ = metrics.evaluate(
+            lbl_tuples, [(ws["hardneg_seq_id"], "hn_veh", 45, 1)], hardneg_rows=hn_tuples
+        )
+        out_sum, _ = metrics.evaluate(
+            lbl_tuples, [(ws["hardneg_seq_id"], "hn_veh", 20, 1)], hardneg_rows=hn_tuples
+        )
+        assert in_sum["hard_negatives"]["n_false_alarm_episodes_on_hard_negatives"] == 1
+        assert out_sum["hard_negatives"]["n_false_alarm_episodes_on_hard_negatives"] == 0
     finally:
         sys.path.remove(str(ws["sehyun_dir"]))
+        for mod in sehyun_mods:
+            sys.modules.pop(mod, None)
 
     alarm_csv = tmp_path / "alarm.csv"
     pd.DataFrame([
@@ -195,10 +261,12 @@ def test_mock_workspace_and_attribution(tmp_path):
         capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    metrics = json.loads((score_dir / "metrics.json").read_text(encoding="utf-8"))
-    assert metrics["event"]["n_cut_in_events"] == 1
-    assert metrics["event"]["n_true_alarm_episodes"] == 1
-    assert metrics["hard_negatives"]["n_false_alarm_episodes_on_hard_negatives"] == 1
+    metrics_json = json.loads((score_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics_json["event"]["n_cut_in_events"] == 1
+    assert metrics_json["event"]["n_detected"] == 1
+    assert metrics_json["event"]["n_true_alarm_episodes"] == 1
+    assert metrics_json["hard_negatives"]["n_false_alarm_episodes_on_hard_negatives"] == 1
+    assert (score_dir / "events.csv").is_file()
 
     with pytest.raises(ValueError, match="bad"):
         validate_dataframe(pd.DataFrame({"a": [1]}), ("seq_id",), "bad")

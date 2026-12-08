@@ -8,15 +8,19 @@ build/
 .pytest_cache/
 .DS_Store
 
-# Large data, caches, checkpoints, and derived binary artifacts
+# Large data, caches, checkpoints, derived labels, and binary artifacts
 *.npy
 *.npz
 *.parquet
 *.ckpt
 *.pkl
+*.pt
+*.pth
 *.txt
+*.csv
 data/
 tsum_data/
+labels/
 
 # Tracked report tables and figures
 !results/tables/*.csv

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
@@ -13,24 +13,37 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from tsum.schema import MEMBER_TO_TRACK, TRACK_OWNERSHIP
 
+_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth"})
+_FORBIDDEN_PREFIXES = ("data/", "tsum_data/", "labels/")
+
 
 def _normalize(path: str) -> str:
-    norm = path.strip()
-    if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
-        norm = norm[1:-1]
-    norm = norm.replace("\\", "/")
+    norm = path.strip().replace("\\", "/")
     if norm.startswith("./"):
         norm = norm[2:]
     return norm
 
 
+def _is_forbidden(path: str) -> bool:
+    p = PurePosixPath(path)
+    if p.suffix.lower() in _FORBIDDEN_SUFFIXES:
+        return True
+    if any(path == pref[:-1] or path.startswith(pref) for pref in _FORBIDDEN_PREFIXES):
+        return True
+    return p.suffix.lower() == ".csv" and not path.startswith("results/tables/")
+
+
 def _is_allowed(path: str, patterns: tuple[str, ...]) -> bool:
+    if _is_forbidden(path):
+        return False
+    p = PurePosixPath(path)
     for pat in patterns:
         if pat.endswith("/"):
             if path.startswith(pat):
                 return True
         elif any(ch in pat for ch in "*?["):
-            if fnmatch.fnmatchcase(path, pat):
+            pat_p = PurePosixPath(pat)
+            if p.parent == pat_p.parent and fnmatch.fnmatchcase(p.name, pat_p.name):
                 return True
         elif path == pat:
             return True
@@ -39,19 +52,14 @@ def _is_allowed(path: str, patterns: tuple[str, ...]) -> bool:
 
 def _git_changed_paths() -> list[str]:
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "status", "--porcelain", "-uall"],
-        capture_output=True, text=True, check=True,
+        ["git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall", "--no-renames"],
+        capture_output=True, check=True,
     )
     paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
+    for raw in proc.stdout.split(b"\x00"):
+        if len(raw) < 4:
             continue
-        body = line[3:]
-        if " -> " in body:
-            old_p, new_p = body.split(" -> ", 1)
-            paths.extend([_normalize(old_p), _normalize(new_p)])
-        else:
-            paths.append(_normalize(body))
+        paths.append(_normalize(raw[3:].decode("utf-8", errors="surrogateescape")))
     return paths
 
 

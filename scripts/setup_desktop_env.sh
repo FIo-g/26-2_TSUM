@@ -7,6 +7,19 @@ VENV_DIR="${TSUM_VENV:-$HOME/venvs/tsum}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu134}"
 
+canon_path() {
+  "$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
+}
+
+VENV_REAL="$(canon_path "$VENV_DIR")"
+for RO_DIR in "$HOME/venvs/bevtraj" "$HOME/26-2_PBL" "$HOME/pbl_data"; do
+  RO_REAL="$(canon_path "$RO_DIR")"
+  if [[ "$VENV_REAL" == "$RO_REAL" || "$VENV_REAL" == "$RO_REAL/"* ]]; then
+    echo "Refusing protected read-only path for TSUM_VENV: $VENV_REAL" >&2
+    exit 1
+  fi
+done
+
 if [[ ! -d "$VENV_DIR" ]]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
