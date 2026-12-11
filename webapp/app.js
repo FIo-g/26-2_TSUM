@@ -10,8 +10,6 @@ const TYPE_LABEL = {
   hard_negative: '티터치·차선 침범 함정',
   curve: '곡선 정상 주행',
 };
-const ALARM_MODELS = ['M1', 'M3'];
-const PROB_MODELS = ['M5', 'M6'];
 const POINTS = { hit: 100, lead: 20, early: -20, late: -30, miss: -50, pass: 50, false: -50 };
 
 // ---------- seeded PRNG ----------
@@ -52,16 +50,17 @@ function buildDeck(scenarios, mode, seed, rounds) {
     picked = shuffled(picked, rand);
   }
   // per-round jitter so the decision moment is not learnable from round length
-  return picked.map((sc) => ({
-    sc,
-    startFrame: Math.floor(rand() * 11),
-    extraFrames: 5 + Math.floor(rand() * 11),
-  }));
+  return picked.map((sc) => {
+    const startFrame = Math.floor(rand() * 11);
+    const extraFrames = 5 + Math.floor(rand() * 11);
+    return { sc, startFrame: Math.min(startFrame, playEnd({ sc, extraFrames })), extraFrames };
+  });
 }
 
 // ---------- scoring ----------
 function localWindow(sc) {
-  return sc.label_window ? [sc.label_window[0] - sc.t0, sc.label_window[1] - sc.t0] : null;
+  if (sc.type !== 'cut_in' || !sc.label_window) return null;
+  return [sc.label_window[0] - sc.t0, sc.label_window[1] - sc.t0];
 }
 
 function judge(sc, frame) {
@@ -76,27 +75,51 @@ function judge(sc, frame) {
   return frame == null ? { kind: 'pass', points: POINTS.pass } : { kind: 'false', points: POINTS.false };
 }
 
-function modelAlarmSeries(pred) {
-  if (!pred) return null;
-  if (pred.alarm) return pred.alarm;
-  if (pred.prob) return pred.prob.map((p) => (p == null ? null : p >= 0.5 ? 1 : 0));
-  return null;
+function modelThreshold(pred, info) {
+  return pred?.prob && !pred.alarm && Number.isFinite(info?.threshold)
+    ? info.threshold : null;
 }
 
-function modelFirstAlarm(sc, name, lastFrame) {
-  const series = modelAlarmSeries(sc.predictions && sc.predictions[name]);
-  if (!series) return undefined;
-  for (let i = 0; i <= lastFrame && i < series.length; i++) if (series[i] === 1) return i;
-  return null;
+function modelAlarmSeries(pred, info) {
+  const threshold = modelThreshold(pred, info);
+  if (threshold === null) return pred?.alarm ?? null;
+  return pred.prob.map((p) => p == null ? null : Number(p >= threshold));
+}
+
+function judgeModel(round, pred, info) {
+  const series = modelAlarmSeries(pred, info);
+  const samples = series ?? pred?.prob;
+  const win = localWindow(round.sc);
+  const end = playEnd(round);
+  let evaluated = false;
+  let firstHit = null;
+  let falseEpisodes = 0;
+  let episodeStart = null;
+  for (let i = round.startFrame; i <= end + 1; i++) {
+    const sample = i <= end ? samples?.[i] : null;
+    evaluated ||= sample != null;
+    if (series && sample === 1) {
+      if (episodeStart === null) episodeStart = i;
+      if (firstHit === null && win && i >= win[0] && i <= win[1]) firstHit = i;
+    } else if (episodeStart !== null) {
+      if (!win || i - 1 < win[0] || episodeStart > win[1]) falseEpisodes++;
+      episodeStart = null;
+    }
+  }
+  if (!evaluated) return { kind: 'missing' };
+  if (!series) return { kind: 'curve_only' };
+  if (!win) return { kind: falseEpisodes ? 'false' : 'pass', falseEpisodes };
+  if (firstHit === null) return { kind: 'miss', falseEpisodes };
+  return { kind: 'hit', lead: (win[1] - firstHit) / 10, falseEpisodes };
 }
 
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
 const el = {
-  bev: $('bev'), timeline: $('timeline'), flash: $('flash'), dropzone: $('dropzone'), file: $('bundle-file'),
+  bev: $('bev'), timeline: $('timeline'), flash: $('flash'), dropzone: $('dropzone'), dropMessage: $('drop-message'), file: $('bundle-file'),
   setup: $('setup'), seed: $('seed'), seedRandom: $('seed-random'), mode: $('mode'), rounds: $('rounds'),
   start: $('start'), poolInfo: $('pool-info'), react: $('react'), result: $('result'),
-  resultTitle: $('result-title'), resultDetail: $('result-detail'), next: $('next'),
+  resultTitle: $('result-title'), resultDetail: $('result-detail'), legend: $('timeline-legend'), next: $('next'),
   summary: $('summary'), summaryBody: $('summary-body'), summarySeed: $('summary-seed'),
   hudRound: $('hud-round'), hudScore: $('hud-score'), hudPhase: $('hud-phase'), hudTime: $('hud-time'), hudSpeed: $('hud-speed'),
 };
@@ -124,25 +147,66 @@ function setPhase(phase, label) {
 }
 
 // ---------- bundle loading ----------
+function frameArray(values, n) {
+  return Array.isArray(values) && values.length === n;
+}
+
+function validScenario(sc, version) {
+  if (!sc || !Object.hasOwn(TYPE_LABEL, sc.type)) return false;
+  const n = sc.n_frames;
+  if (!Number.isInteger(n) || n < 1 || !Number.isInteger(sc.t0)) return false;
+  if (version === 2 && !Number.isInteger(sc.t_ref)) return false;
+  const decision = version === 2 ? sc.t_ref - sc.t0 : sc.decision_frame;
+  if (!Number.isInteger(decision) || decision < 0 || decision >= n) return false;
+  if (sc.type === 'cut_in') {
+    if (!frameArray(sc.label_window, 2) || !sc.label_window.every(Number.isInteger)) return false;
+    const [start, end] = localWindow(sc);
+    if (start < 0 || end < start || end >= n) return false;
+  }
+  if (!frameArray(sc.ego?.speed, n) || !frameArray(sc.ego.kappa, n)) return false;
+  if (version === 2 || sc.ego.pose != null) {
+    if (!frameArray(sc.ego.pose, n) ||
+        !sc.ego.pose.every((p) => frameArray(p, 3) && p.every(Number.isFinite))) return false;
+  }
+  if (!Array.isArray(sc.agents) || !sc.agents.every((ag) =>
+    frameArray(ag?.xy, n) && ag.xy.every((p) => p === null || (frameArray(p, 2) && p.every(Number.isFinite))) &&
+    (ag.yaw == null || frameArray(ag.yaw, n)))) return false;
+  return Object.values(sc.predictions || {}).every((pred) => pred &&
+    (pred.alarm == null || frameArray(pred.alarm, n)) &&
+    (pred.prob == null || frameArray(pred.prob, n)));
+}
+
 function acceptBundle(bundle) {
-  if (!bundle || !bundle.meta || !Array.isArray(bundle.scenarios) || bundle.scenarios.length === 0) {
+  if (!bundle?.meta || !Array.isArray(bundle.scenarios)) {
     throw new Error('번들 형식이 올바르지 않습니다 (meta, scenarios 필요).');
   }
-  state.bundle = bundle;
-  el.dropzone.hidden = true;
+  const version = bundle.meta.version ?? 1;
+  if (version !== 1 && version !== 2) throw new Error('지원하지 않는 번들 버전입니다.');
+  const scenarios = bundle.scenarios.filter((sc) => validScenario(sc, version)).map((sc) => ({
+    ...sc,
+    decision_frame: version === 2 ? sc.t_ref - sc.t0 : sc.decision_frame,
+  }));
+  const skipped = bundle.scenarios.length - scenarios.length;
+  const models = Array.isArray(bundle.meta.models) ? bundle.meta.models : [];
+  const modelsInfo = version === 2 ? bundle.meta.models_info : undefined;
+  state.bundle = { meta: { ...bundle.meta, version, models, models_info: modelsInfo }, scenarios };
   const c = { cut_in: 0, hard_negative: 0, curve: 0 };
-  bundle.scenarios.forEach((s) => { c[s.type] = (c[s.type] || 0) + 1; });
-  el.poolInfo.textContent = `시나리오 ${bundle.scenarios.length}개 · 끼어들기 ${c.cut_in} · 함정 ${c.hard_negative} · 곡선 ${c.curve}` +
-    (bundle.meta.models && bundle.meta.models.length ? ` · 모델 ${bundle.meta.models.join('/')}` : '');
-  el.rounds.max = String(bundle.scenarios.length);
-  if (Number(el.rounds.value) > bundle.scenarios.length) el.rounds.value = String(bundle.scenarios.length);
-  el.start.disabled = false;
-  setPhase('idle', '준비');
+  scenarios.forEach((s) => { c[s.type]++; });
+  el.poolInfo.textContent = `시나리오 ${scenarios.length}개 · 끼어들기 ${c.cut_in} · 함정 ${c.hard_negative} · 곡선 ${c.curve}` +
+    (skipped ? ` · 형식 오류로 제외 ${skipped}개` : '') +
+    (models.length ? ` · 모델 ${models.join('/')}` : '');
+  el.rounds.max = String(Math.max(1, scenarios.length));
+  if (scenarios.length && Number(el.rounds.value) > scenarios.length) el.rounds.value = String(scenarios.length);
+  el.start.disabled = !scenarios.length;
+  el.dropzone.hidden = scenarios.length > 0;
+  el.dropMessage.textContent = '번들에 사용할 수 있는 시나리오가 없습니다.';
+  setPhase('idle', scenarios.length ? '준비' : '사용할 시나리오 없음');
   drawIdle();
 }
 
 function showDropzone() {
   el.dropzone.hidden = false;
+  el.dropMessage.textContent = 'bundle.json을 불러오지 못했습니다.';
   setPhase('idle', '번들 필요');
 }
 
@@ -175,7 +239,7 @@ el.dropzone.addEventListener('drop', (e) => { if (e.dataTransfer.files[0]) readF
 
 // ---------- session flow ----------
 function startSession() {
-  if (!state.bundle) return;
+  if (!state.bundle?.scenarios.length) return;
   const seed = Math.max(0, Math.floor(Number(el.seed.value) || 0)) >>> 0;
   el.seed.value = String(seed);
   const rounds = Math.max(1, Math.floor(Number(el.rounds.value) || 1));
@@ -209,11 +273,15 @@ function playEnd(round) {
   return Math.min(round.sc.n_frames - 1, round.sc.decision_frame + round.extraFrames);
 }
 
+function playbackFrame(round, now) {
+  return round.startFrame + Math.max(0, now - state.playStart) / FRAME_MS;
+}
+
 function tick(now) {
   const round = state.deck[state.idx];
   if (!round) return;
   const sc = round.sc;
-  const f = round.startFrame + (now - state.playStart) / FRAME_MS;
+  const f = playbackFrame(round, now);
   const end = state.phase === 'play' ? playEnd(round) : sc.n_frames - 1;
   state.frameF = Math.min(f, end);
   drawBev(sc, state.frameF, state.phase !== 'play');
@@ -222,7 +290,7 @@ function tick(now) {
   el.hudSpeed.textContent = `${Math.round(speed * 3.6)} km/h`;
   if (f >= end) {
     if (state.phase === 'play') {
-      setPhase('reveal', '정답 공개 · 실제 후속 궤적');
+      setPhase('reveal', '정답 공개 · 실제 궤적');
     } else if (state.phase === 'reveal') {
       return showResult();
     }
@@ -234,8 +302,11 @@ function react() {
   const now = performance.now();
   if (state.phase !== 'play' || state.pressFrame !== null) return;
   if (now - state.lastReactAt < REACT_GAP_MS) return;
+  const round = state.deck[state.idx];
+  const frame = playbackFrame(round, now);
+  if (frame > playEnd(round)) return;
   state.lastReactAt = now;
-  state.pressFrame = Math.round(state.frameF);
+  state.pressFrame = frame;
   el.react.classList.add('pressed');
   el.flash.classList.remove('on');
   void el.flash.offsetWidth; // restart animation
@@ -248,12 +319,10 @@ function showResult() {
   const verdict = judge(sc, state.pressFrame);
   state.score += verdict.points;
   el.hudScore.textContent = String(state.score);
-  const lastFrame = playEnd(round);
-  const models = {};
-  (state.bundle.meta.models || []).forEach((m) => {
-    const first = modelFirstAlarm(sc, m, lastFrame);
-    if (first !== undefined) models[m] = judge(sc, first);
-  });
+  const { models: names, models_info: info } = state.bundle.meta;
+  const models = Object.fromEntries(names.map((name) => [
+    name, judgeModel(round, sc.predictions?.[name], info?.[name]),
+  ]));
   state.log.push({ sc, verdict, models });
 
   const titles = {
@@ -266,38 +335,42 @@ function showResult() {
   if (verdict.kind === 'hit') parts.push(`리드타임 ${verdict.lead.toFixed(1)} s`);
   if (verdict.kind === 'late') parts.push(`진입 후 ${verdict.delay.toFixed(1)} s 늦음`);
   if (verdict.kind === 'early') parts.push(`진입 ${verdict.lead.toFixed(1)} s 전, 정답 구간 이전`);
-  const modelText = Object.entries(models).map(([m, v]) => `${m} ${shortKind(v.kind)}`).join(' · ');
+  const modelText = Object.entries(models).filter(([, v]) => v.kind !== 'curve_only').map(([name, v]) => {
+    const verdictText = v.kind === 'hit' ? `탐지 (리드타임 ${v.lead.toFixed(1)} s)` :
+      { miss: '놓침', pass: '무경보', missing: '예측 없음' }[v.kind];
+    const episodes = v.falseEpisodes ? `오경보 ${v.falseEpisodes}회` : '';
+    return [name, verdictText, episodes].filter(Boolean).join(' ');
+  }).join(' · ');
   if (modelText) parts.push(modelText);
   parts.push(`${sc.seq_id} / ${sc.track_id}`);
   el.resultDetail.textContent = parts.join(' · ');
   setPhase('result', '라운드 종료');
   el.result.hidden = false;
+  renderTimelineLegend(sc);
+  drawBev(sc, state.frameF, true);
   state.tlAnimStart = performance.now();
   requestAnimationFrame(drawTimelineAnimated);
   el.next.focus({ preventScroll: true });
 }
 
-function shortKind(kind) {
-  return { hit: '정답', early: '이른 경보', late: '지연', miss: '놓침', pass: '무경보', false: '오경보' }[kind] || kind;
-}
-
 function finishSession() {
   setPhase('done', '세션 종료');
   el.result.hidden = true;
-  const rows = [['나', (l) => l.verdict]].concat(
-    (state.bundle.meta.models || []).map((m) => [m, (l) => l.models[m]]),
-  );
+  const rows = [['나', state.log.map((l) => l.verdict)], ...state.bundle.meta.models.map((name) => [
+    name, state.log.map((l) => l.models[name]).filter((v) => v.kind !== 'missing' && v.kind !== 'curve_only'),
+  ])];
   el.summaryBody.textContent = '';
-  rows.forEach(([name, pick]) => {
-    const vs = state.log.map(pick).filter(Boolean);
-    if (vs.length === 0) return;
-    const hits = vs.filter((v) => v.kind === 'hit');
-    const missed = vs.filter((v) => v.kind === 'miss' || v.kind === 'late').length;
-    const wrong = vs.filter((v) => v.kind === 'false' || v.kind === 'early').length;
+  rows.forEach(([name, verdicts], index) => {
+    const hits = verdicts.filter((v) => v.kind === 'hit');
+    const missed = verdicts.filter((v) => v.kind === 'miss' || v.kind === 'late').length;
+    const wrong = index === 0
+      ? verdicts.filter((v) => v.kind === 'false' || v.kind === 'early').length
+      : verdicts.reduce((total, v) => total + v.falseEpisodes, 0);
     const lead = hits.length ? (hits.reduce((s, v) => s + v.lead, 0) / hits.length).toFixed(1) + ' s' : '–';
+    const stats = verdicts.length ? [hits.length, missed, wrong, lead] : ['–', '–', '–', '–'];
     const tr = document.createElement('tr');
-    if (name === '나') tr.className = 'me';
-    [name, hits.length, missed, wrong, lead].forEach((v) => {
+    if (index === 0) tr.className = 'me';
+    [name, verdicts.length, ...stats].forEach((v) => {
       const td = document.createElement('td');
       td.textContent = String(v);
       tr.appendChild(td);
@@ -335,6 +408,8 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- drawing ----------
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+const BODY_FONT = getComputedStyle(document.body).fontFamily;
+const MONO_FONT = cssVar('--mono');
 const COLORS = {};
 function loadColors() {
   ['--bg', '--surface', '--surface-2', '--line', '--text', '--muted', '--accent', '--good', '--bad'].forEach((n) => { COLORS[n.slice(2)] = cssVar(n); });
@@ -357,6 +432,8 @@ function bevProjector(w, h) {
     scale,
     x: (latY) => w / 2 - latY * scale,
     y: (lonX) => h - (lonX + VIEW_BACK_M) * scale,
+    contains: ([x, y], radius) => x >= -VIEW_BACK_M - radius && x <= VIEW_AHEAD_M + radius &&
+      Math.abs(y) <= w / (2 * scale) + radius,
   };
 }
 
@@ -385,7 +462,7 @@ function headingAt(xy, f) {
   return 0;
 }
 
-function drawLanes(ctx, P, kappa, w) {
+function drawLanes(ctx, P, kappa) {
   const road = 7.0;
   const curve = (off, x) => off + 0.5 * kappa * x * x;
   ctx.fillStyle = COLORS['surface-2'];
@@ -408,11 +485,12 @@ function drawLanes(ctx, P, kappa, w) {
   });
 }
 
-function drawAgent(ctx, P, ag, f, highlight) {
+function drawAgent(ctx, P, ag, f, highlight, legacy) {
   const pos = lerpPoint(ag.xy, f);
   if (!pos) return;
   const [len, wid] = SIZE[ag.type] || [1.0, 1.0];
-  const hd = headingAt(ag.xy, f);
+  if (!P.contains(pos, Math.hypot(len, wid) / 2)) return;
+  const hd = ag.yaw?.[Math.floor(f)] ?? (legacy ? headingAt(ag.xy, f) : 0);
   ctx.save();
   ctx.translate(P.x(pos[1]), P.y(pos[0]));
   ctx.rotate(-hd);
@@ -433,7 +511,7 @@ function drawAgent(ctx, P, ag, f, highlight) {
     if (ag.type === 'bus') {
       ctx.rotate(Math.PI / 2);
       ctx.fillStyle = COLORS.bg;
-      ctx.font = `600 ${Math.max(9, W * 0.45)}px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.font = `600 ${Math.max(9, W * 0.45)}px ${BODY_FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('BUS', 0, 0);
@@ -442,16 +520,27 @@ function drawAgent(ctx, P, ag, f, highlight) {
   ctx.restore();
 }
 
-function drawTrail(ctx, P, xy, from, to) {
+function pointInCurrentFrame([x, y], [fromX, fromY, fromYaw], [curX, curY, curYaw]) {
+  const fromCos = Math.cos(fromYaw);
+  const fromSin = Math.sin(fromYaw);
+  const dx = fromX + fromCos * x - fromSin * y - curX;
+  const dy = fromY + fromSin * x + fromCos * y - curY;
+  const curCos = Math.cos(curYaw);
+  const curSin = Math.sin(curYaw);
+  return [curCos * dx + curSin * dy, -curSin * dx + curCos * dy];
+}
+
+function drawTrail(ctx, P, xy, frame, poses) {
   ctx.save();
   ctx.strokeStyle = COLORS.accent;
   ctx.lineWidth = 2;
   ctx.setLineDash([4, 5]);
   ctx.beginPath();
   let pen = false;
-  for (let i = Math.max(0, from); i <= Math.min(to, xy.length - 1); i++) {
-    const p = xy[i];
-    if (!p) { pen = false; continue; }
+  for (let i = poses ? 0 : frame; i < xy.length; i++) {
+    const point = xy[i];
+    if (!point) { pen = false; continue; }
+    const p = poses ? pointInCurrentFrame(point, poses[i], poses[frame]) : point;
     if (pen) ctx.lineTo(P.x(p[1]), P.y(p[0])); else ctx.moveTo(P.x(p[1]), P.y(p[0]));
     pen = true;
   }
@@ -477,21 +566,21 @@ function drawBev(sc, f, reveal) {
   const P = bevProjector(w, h);
   ctx.fillStyle = COLORS.surface;
   ctx.fillRect(0, 0, w, h);
-  const kappa = sc.ego.kappa[Math.min(Math.floor(f), sc.ego.kappa.length - 1)] || 0;
-  drawLanes(ctx, P, kappa, w);
+  const frame = Math.floor(f);
+  drawLanes(ctx, P, sc.ego.kappa[frame] || 0);
   // distance ticks
   ctx.fillStyle = COLORS.muted;
-  ctx.font = `11px ${cssVar('--mono')}`;
+  ctx.font = `11px ${MONO_FONT}`;
   for (let x = 10; x <= VIEW_AHEAD_M; x += 10) ctx.fillText(`${x} m`, 10, P.y(x) + 4);
   const target = sc.agents.find((a) => a.is_target);
-  if (reveal && target) drawTrail(ctx, P, target.xy, Math.floor(f), sc.n_frames - 1);
-  sc.agents.forEach((ag) => drawAgent(ctx, P, ag, f, reveal && ag.is_target));
+  if (reveal && target) drawTrail(ctx, P, target.xy, frame, sc.ego.pose);
+  sc.agents.forEach((ag) => drawAgent(ctx, P, ag, f, reveal && ag.is_target, state.bundle.meta.version === 1));
   drawEgo(ctx, P);
-  if (reveal && sc.label_window) {
-    const win = localWindow(sc);
+  const win = localWindow(sc);
+  if (reveal && win) {
     const inWin = f >= win[0] && f <= win[1];
     ctx.fillStyle = COLORS.accent;
-    ctx.font = `600 13px ${getComputedStyle(document.body).fontFamily}`;
+    ctx.font = `600 13px ${BODY_FONT}`;
     ctx.fillText(f > win[1] ? '진입 완료' : inWin ? '정답 구간' : '', 12, h - 14);
   }
 }
@@ -501,19 +590,60 @@ function drawIdle() {
   const P = bevProjector(w, h);
   ctx.fillStyle = COLORS.surface;
   ctx.fillRect(0, 0, w, h);
-  drawLanes(ctx, P, 0, w);
+  drawLanes(ctx, P, 0);
   drawEgo(ctx, P);
   ctx.fillStyle = COLORS.muted;
-  ctx.font = `14px ${getComputedStyle(document.body).fontFamily}`;
+  ctx.font = `14px ${BODY_FONT}`;
   ctx.textAlign = 'center';
   ctx.fillText(state.phase === 'done' ? '세션이 끝났습니다. 시드를 바꿔 다시 시작하세요.' : '시드와 모드를 고르고 시작을 누르세요.', w / 2, h * 0.32);
   ctx.textAlign = 'left';
 }
 
 function drawTimelineAnimated(now) {
+  if (state.phase !== 'result') return;
   const progress = Math.min(1, (now - state.tlAnimStart) / 700);
   drawTimeline(progress);
-  if (progress < 1 && state.phase === 'result') requestAnimationFrame(drawTimelineAnimated);
+  if (progress < 1) requestAnimationFrame(drawTimelineAnimated);
+}
+
+const PROB_COLORS = ['#7fc79a', '#8aaee9', '#d5a0db', '#e8c58b'];
+
+function timelineModels(sc) {
+  const { models, models_info: info } = state.bundle.meta;
+  return models.map((name, index) => {
+    const pred = sc.predictions?.[name];
+    const alarm = modelAlarmSeries(pred, info?.[name]);
+    return {
+      name,
+      label: info?.[name]?.label || name,
+      alarm: alarm?.some((p) => p != null) ? alarm : null,
+      prob: pred?.prob?.some((p) => p != null) ? pred.prob : null,
+      threshold: modelThreshold(pred, info?.[name]),
+      color: PROB_COLORS[index % PROB_COLORS.length],
+    };
+  });
+}
+
+function renderTimelineLegend(sc) {
+  const models = timelineModels(sc);
+  el.legend.replaceChildren();
+  const add = (type, text, title = '', color = '') => {
+    const item = document.createElement('li');
+    const swatch = document.createElement('i');
+    swatch.className = `sw sw-${type}`;
+    if (color) swatch.style.backgroundColor = color;
+    if (title) item.title = title;
+    item.append(swatch, text);
+    el.legend.appendChild(item);
+  };
+  if (localWindow(sc)) add('window', '정답 구간');
+  if (state.pressFrame !== null) add('user', '내 반응');
+  models.forEach(({ name, label, alarm, prob, threshold, color }) => {
+    if (alarm) add('alarm', `${name} 경보`, label);
+    if (prob) add('prob', `${name} 확률${threshold === null ? '' : ` · 임계값 ${threshold}`}`, label, color);
+  });
+  const alarmCount = models.filter((model) => model.alarm).length;
+  el.timeline.style.height = `${Math.max(190, 80 + alarmCount * 18)}px`;
 }
 
 function drawTimeline(progress) {
@@ -525,14 +655,14 @@ function drawTimeline(progress) {
   const padR = 8;
   const n = sc.n_frames;
   const X = (i) => padL + ((w - padL - padR) * i) / Math.max(1, n - 1);
-  const models = state.bundle.meta.models || [];
-  const alarmRows = ALARM_MODELS.filter((m) => models.includes(m) && modelAlarmSeries(sc.predictions[m]));
+  const models = timelineModels(sc);
+  const alarmRows = models.filter((model) => model.alarm);
   const rowH = 14;
   const probTop = 8 + alarmRows.length * (rowH + 4) + 6;
   const probBottom = h - 18;
   const Y = (p) => probBottom - (probBottom - probTop) * p;
   ctx.clearRect(0, 0, w, h);
-  ctx.font = `11px ${cssVar('--mono')}`;
+  ctx.font = `11px ${MONO_FONT}`;
 
   const win = localWindow(sc);
   if (win) {
@@ -545,31 +675,36 @@ function drawTimeline(progress) {
   ctx.rect(0, 0, clipX, h);
   ctx.clip();
 
-  alarmRows.forEach((m, r) => {
-    const series = modelAlarmSeries(sc.predictions[m]);
+  const cellW = X(1) - X(0);
+  alarmRows.forEach(({ alarm }, r) => {
     const y0 = 8 + r * (rowH + 4);
-    ctx.fillStyle = COLORS.line;
-    ctx.fillRect(padL, y0, w - padL - padR, rowH);
-    ctx.fillStyle = '#6d7684';
-    for (let i = 0; i < series.length; i++) if (series[i] === 1) ctx.fillRect(X(i) - 0.5, y0, Math.max(1.5, X(1) - X(0)), rowH);
+    alarm.forEach((sample, i) => {
+      if (sample == null) return;
+      ctx.fillStyle = sample === 1 ? '#6d7684' : COLORS.line;
+      ctx.fillRect(X(i) - cellW / 2, y0, cellW, rowH);
+    });
   });
-  ctx.strokeStyle = COLORS.line;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 4]);
-  ctx.beginPath();
-  ctx.moveTo(padL, Y(0.5));
-  ctx.lineTo(w - padR, Y(0.5));
-  ctx.stroke();
-  ctx.setLineDash([]);
-  PROB_MODELS.filter((m) => models.includes(m) && sc.predictions[m] && sc.predictions[m].prob).forEach((m) => {
-    const prob = sc.predictions[m].prob;
-    ctx.strokeStyle = m === 'M6' ? COLORS.text : COLORS.muted;
-    ctx.lineWidth = m === 'M6' ? 2 : 1.25;
+  models.filter((model) => model.prob).forEach(({ prob, threshold, color }) => {
+    ctx.strokeStyle = color;
+    if (threshold !== null) {
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, Y(threshold));
+      ctx.lineTo(w - padR, Y(threshold));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+    ctx.lineWidth = 1.5;
+    ctx.fillStyle = color;
     ctx.beginPath();
     let pen = false;
     for (let i = 0; i < prob.length; i++) {
       if (prob[i] == null) { pen = false; continue; }
       if (pen) ctx.lineTo(X(i), Y(prob[i])); else ctx.moveTo(X(i), Y(prob[i]));
+      if (!pen && prob[i + 1] == null) ctx.fillRect(X(i) - 1, Y(prob[i]) - 1, 2, 2);
       pen = true;
     }
     ctx.stroke();
@@ -578,12 +713,12 @@ function drawTimeline(progress) {
 
   // labels
   ctx.fillStyle = COLORS.muted;
-  alarmRows.forEach((m, r) => ctx.fillText(m, 4, 8 + r * (rowH + 4) + 11));
-  const probModels = PROB_MODELS.filter((m) => models.includes(m) && sc.predictions[m] && sc.predictions[m].prob);
-  if (probModels.length) ctx.fillText(probModels.join('/'), 4, Y(0.5) + 4);
-  // decision + end-of-play markers
+  alarmRows.forEach(({ name }, r) => ctx.fillText(name, 4, 8 + r * (rowH + 4) + 11, padL - 8));
+  // Playback boundaries
   ctx.strokeStyle = COLORS.muted;
   ctx.beginPath();
+  ctx.moveTo(X(round.startFrame), 4);
+  ctx.lineTo(X(round.startFrame), probBottom);
   ctx.moveTo(X(playEnd(round)), 4);
   ctx.lineTo(X(playEnd(round)), probBottom);
   ctx.stroke();

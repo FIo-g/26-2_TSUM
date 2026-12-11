@@ -6,7 +6,7 @@ import pandas as pd
 
 from tsum.eval.case_plots import plot_error_cases
 from tsum.schema import AV2_ATTRIBUTION, ERROR_CASE_COLS, WEBAPP_BUNDLE_REQUIRED_KEYS, make_mock_workspace
-from tsum.webapp_export import export_webapp_bundle
+from tsum.webapp_export import _mock_model_preds, export_webapp_bundle, normalize_id, vote_alarm_tables
 
 
 def test_webapp_bundle_schema_and_seeded_order(tmp_path):
@@ -51,9 +51,9 @@ def _mock_preds(ws, seq_ids_tracks, n_steps=110):
 
 def test_webapp_bundle_stratified_types_and_reproducible(tmp_path):
     ws = make_mock_workspace(tmp_path, n_seqs=6)
-    preds = _mock_preds(ws, [(ws["cutin_seq_id"], "cutin_veh"), (ws["hardneg_seq_id"], "hn_veh")])
-    m3 = preds[["seq_id", "track_id", "timestep", "alarm"]]
-    kwargs = dict(model_preds={"M3": m3, "M6": preds}, n_cutin=15, n_hardneg=15, n_curve=10, seed=7)
+    preds = _mock_model_preds(ws["cache_val"])
+    kwargs = dict(model_preds={"M3": preds["M3"], "M6": preds["M6"]}, n_cutin=15, n_hardneg=15, n_curve=10, seed=7,
+                  model_info={"M6": {"threshold": 0.42, "label": "E2-CutIn"}})
     a = export_webapp_bundle(ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
                              out_json=tmp_path / "a.json", **kwargs)
     b = export_webapp_bundle(ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
@@ -66,25 +66,68 @@ def test_webapp_bundle_stratified_types_and_reproducible(tmp_path):
         by_type.setdefault(sc["type"], []).append(sc)
     # 요청 수보다 실제 후보가 적으면 가용 최대치만 담되 유형 태그는 유지
     assert len(by_type["cut_in"]) == 1
-    assert len(by_type["hard_negative"]) == 2
+    # 실제 끼어들기 시퀀스(encroach_veh)는 함정 후보에서 제외 → hn_veh 1건만
+    assert [sc["track_id"] for sc in by_type["hard_negative"]] == ["hn_veh"]
     assert len(by_type["curve"]) >= 1
-    assert data["meta"]["counts"]["requested"] == {"cut_in": 15, "hard_negative": 15, "curve": 10}
-    assert data["meta"]["models"] == ["M3", "M6"]
+    meta = data["meta"]
+    assert meta["version"] == 2
+    assert meta["counts"]["requested"] == {"cut_in": 15, "hard_negative": 15, "curve": 10}
+    assert meta["models"] == ["M3", "M6"]
+    assert meta["models_info"]["M3"] == {"kind": "alarm", "threshold": None, "label": "M3"}
+    assert meta["models_info"]["M6"] == {"kind": "prob", "threshold": 0.42, "label": "E2-CutIn"}
+    assert len({sc["id"] for sc in data["scenarios"]}) == len(data["scenarios"])
 
     cut = by_type["cut_in"][0]
-    assert cut["t_cross"] == 55 and cut["label_window"] == [30, 55]
+    assert cut["t_cross"] == 55 and cut["t_ref"] == 55 and cut["label_window"] == [30, 55]
+    assert cut["decision_frame"] == cut["t_ref"] - cut["t0"]
     n = cut["n_frames"]
-    assert len(cut["ego"]["speed"]) == n and len(cut["ego"]["kappa"]) == n
+    assert len(cut["ego"]["speed"]) == n and len(cut["ego"]["kappa"]) == n and len(cut["ego"]["pose"]) == n
+    assert cut["ego"]["pose"][cut["decision_frame"]] == [0.0, 0.0, 0.0]
     target = [ag for ag in cut["agents"] if ag["is_target"]]
-    assert len(target) == 1 and target[0]["track_id"] == "cutin_veh" and len(target[0]["xy"]) == n
+    assert len(target) == 1 and target[0]["track_id"] == "cutin_veh"
+    assert len(target[0]["xy"]) == n and len(target[0]["yaw"]) == n
     m6 = cut["predictions"]["M6"]
     assert len(m6["prob"]) == n and len(m6["alarm"]) == n
     assert cut["predictions"]["M3"]["prob"] is None
 
+    hn = by_type["hard_negative"][0]
+    assert hn["label_window"] is None and hn["t_cross"] is None and hn["t_event"] == 55
     for sc in by_type["curve"]:
         assert sc["t_cross"] is None and sc["label_window"] is None
         assert sc["max_yaw_change_deg_5s"] >= 5.0
         assert all(not ag["is_target"] or ag["track_id"].startswith("curve_veh") for ag in sc["agents"])
+
+
+def test_webapp_bundle_requires_predictions_for_targets(tmp_path):
+    ws = make_mock_workspace(tmp_path, n_seqs=6)
+    preds = _mock_preds(ws, [(ws["cutin_seq_id"], "cutin_veh"), (ws["hardneg_seq_id"], "hn_veh")])
+    kw = dict(n_cutin=15, n_hardneg=15, n_curve=10, seed=7)
+    strict = json.loads(export_webapp_bundle(ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
+                                             {"M6": preds}, tmp_path / "s.json", **kw).read_text(encoding="utf-8"))
+    loose = json.loads(export_webapp_bundle(ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
+                                            {"M6": preds}, tmp_path / "l.json", require_preds=False,
+                                            **kw).read_text(encoding="utf-8"))
+    # 곡선 후보 차량에는 예측이 없으므로 기본값(require_preds=True)에서는 빠진다
+    assert strict["meta"]["counts"]["actual"]["curve"] == 0
+    assert loose["meta"]["counts"]["actual"]["curve"] >= 1
+
+
+def test_webapp_bundle_ids_nonfinite_and_vote(tmp_path):
+    ws = make_mock_workspace(tmp_path, n_seqs=2)
+    preds = _mock_preds(ws, [(ws["cutin_seq_id"], "cutin_veh")])
+    preds.loc[preds["timestep"] == 50, "prob"] = float("inf")
+    out = export_webapp_bundle(ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"], {"M6": preds},
+                               tmp_path / "b.json", n_cutin=1, n_hardneg=0, n_curve=0)
+    text = out.read_text(encoding="utf-8")
+    assert "Infinity" not in text and "NaN" not in text
+    cut = json.loads(text)["scenarios"][0]
+    assert cut["predictions"]["M6"]["prob"][50 - cut["t0"]] is None
+
+    assert normalize_id("123.0") == "123" and normalize_id("007") == "007" and normalize_id(" ab ") == "ab"
+    key = pd.DataFrame({"seq_id": ["s"] * 3, "track_id": ["1.0"] * 3, "timestep": [20, 21, 22]})
+    seeds = [key.assign(alarm=a) for a in ([1, 0, 1], [1, 1, 0], [0, 0, 1])]
+    voted = vote_alarm_tables(seeds, min_votes=2)
+    assert voted["alarm"].tolist() == [1, 0, 1] and voted["track_id"].tolist() == ["1"] * 3
 
 
 def test_webapp_bundle_rejects_missing_label_columns(tmp_path):
@@ -97,3 +140,19 @@ def test_webapp_bundle_rejects_missing_label_columns(tmp_path):
         assert "labels_csv" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("missing label columns must raise ValueError")
+
+
+def test_plot_error_cases_skips_missing_tracks(tmp_path):
+    ws = make_mock_workspace(tmp_path, n_seqs=2)
+    cases = tmp_path / "error_cases.csv"
+    pd.DataFrame([
+        {"case_type": "missed_cutin_fn", "seq_id": ws["cutin_seq_id"], "track_id": "no_such_track",
+         "t_cross_idx": 55, "m3_alarm_count": 0, "m6_max_prob": 0.1, "note": "missing"},
+        {"case_type": "missed_cutin_fn", "seq_id": ws["cutin_seq_id"], "track_id": "cutin_veh",
+         "t_cross_idx": None, "m3_alarm_count": 0, "m6_max_prob": 0.1, "note": "ok"},
+    ], columns=ERROR_CASE_COLS).to_csv(cases, index=False)
+    figs = plot_error_cases(cases, ws["cache_val"], _mock_model_preds(ws["cache_val"]), tmp_path / "figs",
+                            max_per_category=1)
+    assert len(figs) == 1 and "cutin_veh" in figs[0].name
+    skipped = pd.read_csv(tmp_path / "figs" / "skipped_cases.csv")
+    assert skipped["track_id"].tolist() == ["no_such_track"]

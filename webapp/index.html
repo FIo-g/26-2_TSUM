@@ -29,7 +29,7 @@
       </div>
       <div id="flash" class="flash" aria-hidden="true"></div>
       <div id="dropzone" class="dropzone" hidden>
-        <p><b>bundle.json</b>을 불러오지 못했습니다.</p>
+        <p id="drop-message">bundle.json을 불러오지 못했습니다.</p>
         <p>파일을 여기로 끌어 놓거나 직접 선택하세요.</p>
         <label class="btn ghost">번들 선택<input id="bundle-file" type="file" accept=".json,application/json" hidden></label>
       </div>
@@ -61,7 +61,7 @@
         <p id="pool-info" class="hint"></p>
       </form>
 
-      <div class="block">
+      <div class="block reaction">
         <button id="react" type="button" class="btn react" disabled>끼어든다! <kbd>Space</kbd></button>
         <p class="hint">옆 차가 내 차로로 들어올 것 같으면 누르세요. 실제 진입 2.5초 전부터 진입 순간까지 누르면 정답입니다.</p>
       </div>
@@ -70,19 +70,14 @@
         <h2 id="result-title">결과</h2>
         <p id="result-detail" class="result-detail"></p>
         <canvas id="timeline" aria-label="반응 시점과 모델 판정 비교 타임라인"></canvas>
-        <ul class="legend">
-          <li><i class="sw sw-window"></i>정답 구간 2.5 s</li>
-          <li><i class="sw sw-user"></i>내 반응</li>
-          <li><i class="sw sw-alarm"></i>규칙·PBL 경보</li>
-          <li><i class="sw sw-prob"></i>제안 모델 확률</li>
-        </ul>
+        <ul id="timeline-legend" class="legend" aria-label="타임라인 범례"></ul>
         <button id="next" type="button" class="btn primary">다음 <kbd>Enter</kbd></button>
       </div>
 
       <div id="summary" class="block summary" hidden>
         <h2>세션 요약</h2>
         <table>
-          <thead><tr><th></th><th>정답</th><th>놓침·지연</th><th>오반응</th><th>평균 리드</th></tr></thead>
+          <thead><tr><th>대상</th><th>판정 라운드</th><th>정답</th><th>놓침·지연</th><th>오반응·오경보</th><th>평균 리드</th></tr></thead>
           <tbody id="summary-body"></tbody>
         </table>
         <p id="summary-seed" class="hint"></p>

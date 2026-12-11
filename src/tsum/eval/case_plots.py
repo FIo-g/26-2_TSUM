@@ -13,7 +13,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from tsum.schema import AV2_ATTRIBUTION, ERROR_CASE_COLS, HZ, LABEL_FRAMES, LANE_WIDTH, validate_dataframe  # noqa: E402
-from tsum.webapp_export import load_shard  # noqa: E402
+from tsum.webapp_export import load_shard, normalize_id  # noqa: E402
 
 CASE_TITLES: dict[str, str] = {
     "curve_fp_blocked": "Curve false alarm blocked (M3 alarm -> M6 quiet)",
@@ -57,6 +57,15 @@ def _ego_path(ego_pose: np.ndarray, t_ref: int) -> np.ndarray:
     return np.stack([np.cos(h0) * dx + np.sin(h0) * dy, -np.sin(h0) * dx + np.cos(h0) * dy], axis=-1)
 
 
+def _moving_path(path: np.ndarray, min_step: float = 0.2) -> np.ndarray:
+    """Drop near-duplicate ego positions (stopped ego) so lane normals stay well defined."""
+    keep = [0]
+    for i in range(1, len(path)):
+        if np.hypot(*(path[i] - path[keep[-1]])) >= min_step:
+            keep.append(i)
+    return path[keep]
+
+
 def _lane_offsets(path: np.ndarray, offset: float) -> np.ndarray:
     d = np.gradient(path, axis=0)
     norm = np.hypot(d[:, 0], d[:, 1])
@@ -65,23 +74,55 @@ def _lane_offsets(path: np.ndarray, offset: float) -> np.ndarray:
     return path + offset * normal
 
 
-def _series(df: pd.DataFrame | None, seq_id: str, track_id: str, col: str, n_steps: int) -> np.ndarray | None:
-    if df is None or col not in df.columns:
-        return None
-    sub = df[(df["seq_id"].astype(str) == seq_id) & (df["track_id"].astype(str) == track_id)]
-    out = np.full(n_steps, np.nan)
-    for t, v in zip(sub["timestep"].astype(int), sub[col]):
-        if 0 <= t < n_steps and pd.notna(v):
-            out[t] = float(v)
+def _index_case_preds(model_preds: dict[str, pd.DataFrame], keys: set[tuple[str, str]]) -> dict[str, dict]:
+    """Filter each prediction table to the case keys once and group by (seq_id, track_id)."""
+    seqs = {s for s, _ in keys}
+    out: dict[str, dict] = {}
+    for name, df in model_preds.items():
+        seq = df["seq_id"].astype(str).map(normalize_id)
+        sub = df.loc[seq.isin(seqs).to_numpy()]
+        sub = sub.assign(seq_id=sub["seq_id"].astype(str).map(normalize_id),
+                         track_id=sub["track_id"].astype(str).map(normalize_id))
+        out[name] = {"cols": set(df.columns),
+                     "groups": {k: g for k, g in sub.groupby(["seq_id", "track_id"], sort=False) if k in keys}}
     return out
+
+
+def _series(index: dict, name: str, seq_id: str, track_id: str, col: str, n_steps: int) -> np.ndarray | None:
+    entry = index.get(name)
+    if entry is None or col not in entry["cols"]:
+        return None
+    out = np.full(n_steps, np.nan)
+    sub = entry["groups"].get((seq_id, track_id))
+    if sub is None:
+        return out
+    for t, v in zip(pd.to_numeric(sub["timestep"], errors="coerce"), pd.to_numeric(sub[col], errors="coerce")):
+        if pd.notna(t) and 0 <= int(t) < n_steps and pd.notna(v) and np.isfinite(v):
+            out[int(t)] = float(v)
+    return out
+
+
+def _reference_frame(case: pd.Series, index: dict, seq_id: str, track_id: str, n_steps: int) -> int:
+    """t_cross when given; else the first M3/M1 alarm; else the M6/M5 probability peak; else mid-scene."""
+    if pd.notna(case["t_cross_idx"]):
+        return int(min(max(int(case["t_cross_idx"]), 0), n_steps - 1))
+    for name in ("M3", "M1"):
+        alarm = _series(index, name, seq_id, track_id, "alarm", n_steps)
+        if alarm is not None and (np.nan_to_num(alarm) > 0.5).any():
+            return int(np.argmax(np.nan_to_num(alarm) > 0.5))
+    for name in ("M6", "M5"):
+        prob = _series(index, name, seq_id, track_id, "prob", n_steps)
+        if prob is not None and np.isfinite(prob).any():
+            return int(np.nanargmax(prob))
+    return n_steps // 2
 
 
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "x"
 
 
-def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out_path: Path) -> Path:
-    seq_id, track_id = str(case["seq_id"]), str(case["track_id"])
+def _plot_case(case: pd.Series, shard, index: dict, out_path: Path) -> Path:
+    seq_id, track_id = normalize_id(case["seq_id"]), normalize_id(case["track_id"])
     row = shard.seq_to_row.get(seq_id)
     if row is None:
         raise KeyError(f"seq_id {seq_id!r} not found in shard {shard.path}")
@@ -90,7 +131,7 @@ def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out
         raise KeyError(f"track_id {track_id!r} not found in seq {seq_id!r}")
     n_steps = shard.n_steps
     t_cross = int(case["t_cross_idx"]) if pd.notna(case["t_cross_idx"]) else None
-    t_ref = min(t_cross if t_cross is not None else n_steps // 2, n_steps - 1)
+    t_ref = _reference_frame(case, index, seq_id, track_id, n_steps)
 
     ego_pose = np.asarray(shard.ego_pose[row], dtype=np.float64)
     pts = _to_reference_frame(np.asarray(shard.rel_xy[row], dtype=np.float64),
@@ -98,8 +139,10 @@ def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out
     path = _ego_path(ego_pose, t_ref)
 
     fig, (ax_bev, ax_tl) = plt.subplots(1, 2, figsize=(13, 6.0), gridspec_kw={"width_ratios": [1, 1.6]})
-    for off, style in ((LANE_WIDTH / 2, "-"), (-LANE_WIDTH / 2, "-"), (1.5 * LANE_WIDTH, "--"), (-1.5 * LANE_WIDTH, "--")):
-        lane = _lane_offsets(path, off)
+    lane_path = _moving_path(path)
+    lane_offsets = ((LANE_WIDTH / 2, "-"), (-LANE_WIDTH / 2, "-"), (1.5 * LANE_WIDTH, "--"), (-1.5 * LANE_WIDTH, "--"))
+    for off, style in lane_offsets if len(lane_path) >= 50 else ():  # skip guides unless the ego moves >= 10 m
+        lane = _lane_offsets(lane_path, off)
         ax_bev.plot(lane[:, 1], lane[:, 0], style, color="#9aa4b2", lw=0.8, zorder=1)
     for other in range(pts.shape[0]):
         if other != slot and np.isfinite(pts[other]).any():
@@ -127,7 +170,7 @@ def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out
         ax_tl.axvline(t_cross / HZ, color="#d9480f", lw=1.0, ls="--")
     drew = False
     for k, name in enumerate(ALARM_MODELS):
-        alarm = _series(model_preds.get(name), seq_id, track_id, "alarm", n_steps)
+        alarm = _series(index, name, seq_id, track_id, "alarm", n_steps)
         if alarm is None:
             continue
         band_y = 1.06 + 0.06 * k
@@ -136,7 +179,7 @@ def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out
         ax_tl.text(-0.1, band_y + 0.02, f"{name} alarm", ha="right", va="center", fontsize=8)
         drew = True
     for name, color in zip(PROB_MODELS, ("#7f8fa6", "#1f2a44")):
-        prob = _series(model_preds.get(name), seq_id, track_id, "prob", n_steps)
+        prob = _series(index, name, seq_id, track_id, "prob", n_steps)
         if prob is not None:
             ax_tl.plot(t_axis, prob, color=color, lw=1.8, label=f"{name} prob")
             drew = True
@@ -148,7 +191,8 @@ def _plot_case(case: pd.Series, shard, model_preds: dict[str, pd.DataFrame], out
     ax_tl.set_xlabel("time (s)")
     ax_tl.set_ylabel("cut-in probability")
     ax_tl.grid(alpha=0.25)
-    ax_tl.legend(loc="upper right", bbox_to_anchor=(1.0, 0.83), fontsize=8, frameon=False)
+    if ax_tl.get_legend_handles_labels()[0]:
+        ax_tl.legend(loc="upper right", bbox_to_anchor=(1.0, 0.83), fontsize=8, frameon=False)
     m6 = case.get("m6_max_prob")
     m3 = case.get("m3_alarm_count")
     stats = [f"seq {seq_id}", f"track {track_id}"]
@@ -180,11 +224,29 @@ def plot_error_cases(
     _use_korean_font()
     cases = pd.read_csv(cases_csv, dtype={"seq_id": str, "track_id": str})
     validate_dataframe(cases, ERROR_CASE_COLS, "cases_csv")
+    cases = cases.assign(case_type=cases["case_type"].fillna("unknown").astype(str),
+                         t_cross_idx=pd.to_numeric(cases["t_cross_idx"], errors="coerce"))
     shard = load_shard(Path(shard_path))
+    keys = {(normalize_id(s), normalize_id(t)) for s, t in zip(cases["seq_id"], cases["track_id"])}
+    index = _index_case_preds(model_preds, keys)
     out_dir = Path(out_dir)
     written: list[Path] = []
+    skipped: list[tuple[str, str, str, str]] = []
+    limit = max(int(max_per_category), 0)
     for case_type, grp in cases.groupby("case_type", sort=True):
-        for k, (_, case) in enumerate(grp.head(max(int(max_per_category), 0)).iterrows()):
-            name = f"{_safe(str(case_type))}_{k + 1:02d}_{_safe(str(case['seq_id']))}_{_safe(str(case['track_id']))}.png"
-            written.append(_plot_case(case, shard, model_preds, out_dir / name))
+        n_ok = 0
+        for _, case in grp.iterrows():
+            if n_ok >= limit:
+                break
+            name = (f"{_safe(case_type)}_{n_ok + 1:02d}_{_safe(normalize_id(case['seq_id']))}_"
+                    f"{_safe(normalize_id(case['track_id']))}.png")
+            try:
+                written.append(_plot_case(case, shard, index, out_dir / name))
+                n_ok += 1
+            except KeyError as exc:  # missing seq/track: record and try the next case of this type
+                skipped.append((case_type, str(case["seq_id"]), str(case["track_id"]), str(exc)))
+    if skipped:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(skipped, columns=["case_type", "seq_id", "track_id", "reason"]).to_csv(
+            out_dir / "skipped_cases.csv", index=False)
     return written
