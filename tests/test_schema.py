@@ -1,3 +1,5 @@
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -313,3 +315,264 @@ def test_mock_workspace_and_attribution(tmp_path):
 
     with pytest.raises(ValueError, match="bad"):
         validate_dataframe(pd.DataFrame({"a": [1]}), ("seq_id",), "bad")
+
+
+def _load_run_pipeline_module():
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("run_pipeline", root / "scripts/run_pipeline.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_fake_nvidia_smi(path: Path, body: str) -> str:
+    path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_check_gpu_idle_script(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts/check_gpu_idle.sh"
+    assert script.is_file() and os.access(script, os.X_OK)
+
+    idle_bin = _make_fake_nvidia_smi(tmp_path / "smi_idle", "printf ' \\t\\r\\n '\n")
+    idle_res = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "NVIDIA_SMI_BIN": idle_bin},
+        capture_output=True, text=True,
+    )
+    assert idle_res.returncode == 0, idle_res.stderr
+
+    busy_bin = _make_fake_nvidia_smi(
+        tmp_path / "smi_busy",
+        'if [[ "$*" == *"process_name"* ]]; then printf "12345, python, 4096 MiB\\n"; else printf "12345\\n67890\\n"; fi\n',
+    )
+    busy_res = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "NVIDIA_SMI_BIN": busy_bin},
+        capture_output=True, text=True,
+    )
+    assert busy_res.returncode == 1
+    assert "12345" in busy_res.stderr
+
+    missing_res = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "NVIDIA_SMI_BIN": str(tmp_path / "no_such_nvidia_smi")},
+        capture_output=True, text=True,
+    )
+    assert missing_res.returncode == 2
+
+    fail_bin = _make_fake_nvidia_smi(tmp_path / "smi_fail", "exit 7\n")
+    fail_res = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "NVIDIA_SMI_BIN": fail_bin},
+        capture_output=True, text=True,
+    )
+    assert fail_res.returncode == 2
+
+
+def test_pipeline_dry_run_order_and_val_freeze_lock_guard(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    runner = str(root / "scripts/run_pipeline.py")
+    dry = subprocess.run(
+        [sys.executable, runner, "--stage", "all", "--config", str(root / "configs/default.yaml"), "--dry-run"],
+        capture_output=True, text=True,
+    )
+    assert dry.returncode == 0, dry.stderr
+    order = [line.strip() for line in dry.stdout.splitlines() if line.startswith("STAGE:")]
+    assert order == [
+        "STAGE:labels", "STAGE:m4_past", "STAGE:e2_m6a",
+        "STAGE:train_lgbm_dev", "STAGE:val_freeze", "STAGE:post_analysis",
+    ]
+
+    dry_tsum = tmp_path / "dry_tsum"
+    single_dry = subprocess.run(
+        [sys.executable, runner, "--stage", "e2_m6a", "--tsum-root", str(dry_tsum), "--dry-run"],
+        capture_output=True, text=True,
+    )
+    assert single_dry.returncode == 0
+    assert [line.strip() for line in single_dry.stdout.splitlines() if line.startswith("STAGE:")] == ["STAGE:e2_m6a"]
+    assert not dry_tsum.exists()
+
+    empty_tsum = tmp_path / "empty_tsum"
+    blocked = subprocess.run(
+        [sys.executable, runner, "--stage", "val_freeze", "--tsum-root", str(empty_tsum)],
+        capture_output=True, text=True,
+    )
+    assert blocked.returncode != 0
+    assert "dev_selection_lock.json" in (blocked.stdout + blocked.stderr)
+    assert not empty_tsum.exists()
+
+    eval_dir = tmp_path / "bad_lock_tsum" / "eval"
+    eval_dir.mkdir(parents=True)
+    lock_file = eval_dir / "dev_selection_lock.json"
+    for bad_text in (
+        "{broken json",
+        json.dumps({"selected_m6": "m5", "target_high_recall": 0.85}),
+        json.dumps({"selected_m6": "m6b", "target_high_recall": 0.75}),
+    ):
+        lock_file.write_text(bad_text, encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, runner, "--stage", "val_freeze", "--tsum-root", str(eval_dir.parent)],
+            capture_output=True, text=True,
+        )
+        assert res.returncode != 0
+        assert not (eval_dir.parent / "runs").exists()
+
+    lock_file.write_text(json.dumps({"selected_m6": "m6b", "target_high_recall": 0.86}), encoding="utf-8")
+    (eval_dir / "val_freeze_summary.json").write_text(json.dumps({"selected_m6": "m6b"}), encoding="utf-8")
+    for st in ("val_freeze", "all"):
+        dup = subprocess.run(
+            [sys.executable, runner, "--stage", st, "--tsum-root", str(eval_dir.parent)],
+            capture_output=True, text=True,
+        )
+        assert dup.returncode != 0
+        assert "val_freeze already executed" in (dup.stdout + dup.stderr)
+        assert not (eval_dir.parent / "runs").exists()
+
+
+def test_pipeline_guards_readonly_pbl_and_gpu_busy(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    runner = str(root / "scripts/run_pipeline.py")
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "pbl_data").mkdir(parents=True)
+    symlink_pbl = tmp_path / "link_pbl"
+    symlink_pbl.symlink_to(fake_home / "pbl_data")
+
+    env = {**os.environ, "HOME": str(fake_home)}
+    for ro_target in (
+        "~/pbl_data",
+        "~/pbl_data/sub",
+        "~/26-2_PBL",
+        "~/venvs/bevtraj",
+        str(symlink_pbl),
+        str(root),
+        str(fake_home),
+    ):
+        res = subprocess.run(
+            [sys.executable, runner, "--stage", "labels", "--tsum-root", ro_target, "--dry-run"],
+            env=env, capture_output=True, text=True,
+        )
+        assert res.returncode != 0, ro_target
+        assert "Refusing protected" in (res.stdout + res.stderr), ro_target
+
+    busy_bin = _make_fake_nvidia_smi(tmp_path / "smi_busy_gpu", "printf '9999\\n'\n")
+    gpu_res = subprocess.run(
+        [sys.executable, runner, "--stage", "e2_m6a", "--tsum-root", str(tmp_path / "tsum_gpu")],
+        env={**env, "NVIDIA_SMI_BIN": busy_bin},
+        capture_output=True, text=True,
+    )
+    assert gpu_res.returncode != 0
+    assert "GPU idle check failed" in (gpu_res.stdout + gpu_res.stderr)
+
+
+def test_pipeline_flock_manifest_and_fail_fast(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    rp = _load_run_pipeline_module()
+    root = Path(__file__).resolve().parents[1]
+
+    tsum_locked = tmp_path / "locked_tsum"
+    (tsum_locked / "runs").mkdir(parents=True)
+    with (tsum_locked / "runs" / ".pipeline.lock").open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc_locked = rp.main(["--stage", "labels", "--tsum-root", str(tsum_locked)])
+        assert rc_locked != 0
+
+    called: list[str] = []
+
+    def ok_labels(ctx):
+        called.append("labels")
+
+    def boom_labels(ctx):
+        called.append("labels_boom")
+        raise RuntimeError("boom")
+
+    def unexpected_m4(ctx):
+        called.append("m4_past")
+
+    tsum_ok = tmp_path / "ok_tsum"
+    monkeypatch.setitem(rp.STAGE_HANDLERS, "labels", ok_labels)
+    assert rp.main(["--stage", "labels", "--tsum-root", str(tsum_ok)]) == 0
+    assert called == ["labels"]
+
+    manifests = list((tsum_ok / "runs").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    m_ok = json.loads(manifests[0].read_text(encoding="utf-8"))
+    expected_sha = hashlib.sha256((root / "configs/default.yaml").read_bytes()).hexdigest()
+    assert m_ok["status"] == "completed"
+    assert m_ok["config_sha256"] == expected_sha
+    assert m_ok["git_commit"]
+    assert m_ok["timestamp_utc"] and m_ok["finished_utc"]
+    assert m_ok["stages"][0]["name"] == "labels" and m_ok["stages"][0]["status"] == "completed"
+
+    called.clear()
+    monkeypatch.setitem(rp.STAGE_HANDLERS, "labels", boom_labels)
+    monkeypatch.setitem(rp.STAGE_HANDLERS, "m4_past", unexpected_m4)
+    assert rp.main(["--stage", "all", "--tsum-root", str(tsum_ok)]) != 0
+    assert called == ["labels_boom"]
+    latest_manifest = sorted((tsum_ok / "runs").glob("*/manifest.json"))[-1]
+    m_fail = json.loads(latest_manifest.read_text(encoding="utf-8"))
+    assert m_fail["status"] == "failed"
+    assert "boom" in (m_fail["error"] or "")
+    assert m_fail["stages"][0]["status"] == "failed"
+
+    with pytest.raises(RuntimeError, match="tsum.nonexistent_mod"):
+        rp._load_callable("tsum.nonexistent_mod", "fn")
+
+
+def test_pipeline_boundary_helpers(tmp_path):
+    rp = _load_run_pipeline_module()
+    ws = make_mock_workspace(tmp_path, n_seqs=4)
+
+    fit_seqs = tmp_path / "fit_seqs.txt"
+    dev_seqs = tmp_path / "dev_seqs.txt"
+    fit_seqs.write_text("0000_0000\n", encoding="utf-8")
+    dev_seqs.write_text("3000_0000\n", encoding="utf-8")
+    frag_dir = ws["labels_train_dir"] / "excludes"
+    pd.DataFrame([("3000_0000", "frag_v", "track_fragment"), ("0000_0000", "frag_f", "track_fragment")],
+                 columns=EXCLUDE_COLS).to_csv(frag_dir / "track_fragment_라벨분.csv", index=False)
+
+    splits = rp._split_label_tables(ws["labels_train_dir"], fit_seqs, dev_seqs, tmp_path / "split_out")
+    lbl_fit = pd.read_csv(splits["labels_fit"], dtype={"seq_id": str})
+    lbl_dev = pd.read_csv(splits["labels_dev"], dtype={"seq_id": str})
+    hn_fit = pd.read_csv(splits["hardneg_fit"], dtype={"seq_id": str})
+    hn_dev = pd.read_csv(splits["hardneg_dev"], dtype={"seq_id": str})
+    frag_dev = pd.read_csv(splits["dev_exclude_frag"], dtype={"seq_id": str})
+    assert set(lbl_fit["seq_id"]) == {"0000_0000"}
+    assert set(lbl_dev["seq_id"]) == {"3000_0000"}
+    assert set(hn_fit["seq_id"]) == {"0000_0000"} and len(hn_dev) == 0
+    assert set(frag_dev["seq_id"]) == {"3000_0000"}
+
+    norm = rp._normalize_prob_df(pd.DataFrame({"seq_id": ["s1"], "track_id": ["t1"], "timestep": [20], "m6a_prob": [0.25]}))
+    assert "prob" in norm.columns and norm["prob"].tolist() == [0.25]
+    with pytest.raises(ValueError):
+        rp._normalize_prob_df(pd.DataFrame({"prob": [1.2]}))
+    with pytest.raises(ValueError):
+        rp._normalize_prob_df(pd.DataFrame({"prob": [np.nan]}))
+
+    e2_df = pd.DataFrame({
+        "seq_id": ["s1", "s1"], "track_id": ["t1", "t2"], "timestep": [20, 21], "e2_feat": [1.0, 2.0],
+    })
+    past_df_shuffled = pd.DataFrame({
+        "seq_id": ["s1", "s1"], "track_id": ["t2", "t1"], "timestep": [21, 20], "past_feat": [20.0, 10.0],
+    })
+    emb = np.arange(8, dtype=np.float16).reshape(2, 4)
+    merged, emb_out = rp._merge_past_e2_preserve_emb(past_df_shuffled, e2_df, emb)
+    assert merged["past_feat"].tolist() == [10.0, 20.0]
+    assert emb_out is emb and emb_out.dtype == np.float16
+    with pytest.raises(ValueError):
+        rp._merge_past_e2_preserve_emb(past_df_shuffled, e2_df, emb.astype(np.float32))
+    with pytest.raises(ValueError):
+        rp._merge_past_e2_preserve_emb(past_df_shuffled, e2_df, emb[:1])
+
+    ref_keys = pd.DataFrame({
+        "seq_id": ["s1", "s1"], "track_id": ["t1", "far_t"], "timestep": [20, 20],
+    })
+    roi_pred = pd.DataFrame({
+        "seq_id": ["s1"], "track_id": ["t1"], "timestep": [20], "prob": [0.85],
+    })
+    padded = rp._pad_predictions_to_eval_frames(roi_pred, ref_keys, prob_col="prob", threshold=0.5)
+    assert padded["prob"].tolist() == [0.85, 0.0]
+    assert padded["alarm"].tolist() == [1, 0]
