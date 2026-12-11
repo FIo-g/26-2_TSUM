@@ -21,6 +21,7 @@ build/
 data/
 tsum_data/
 /labels/
+bundle.json
 
 # Tracked report tables and figures
 !results/tables/*.csv

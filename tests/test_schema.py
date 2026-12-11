@@ -146,6 +146,8 @@ def test_ownership_guard_cli(tmp_path):
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
     # .gitignore: /labels/* 차단, src/tsum/labels/extract.py 및 results/tables/*.csv 추적 허용
     assert subprocess.run(["git", "check-ignore", "-q", "labels/train_labels_v0.3.1.csv"], cwd=repo).returncode == 0
+    assert subprocess.run(["git", "check-ignore", "-q", "bundle.json"], cwd=repo).returncode == 0
+    assert subprocess.run(["git", "check-ignore", "-q", "webapp/bundle.json"], cwd=repo).returncode == 0
     assert subprocess.run(["git", "check-ignore", "-q", "src/tsum/labels/extract.py"], cwd=repo).returncode == 1
     assert subprocess.run(["git", "check-ignore", "-q", "results/tables/error_summary.csv"], cwd=repo).returncode == 1
 
