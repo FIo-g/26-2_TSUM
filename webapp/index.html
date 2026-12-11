@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>T-SUM 끼어들기 훈련</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>끼어들기 감각 훈련</h1>
+      <span class="brand-sub">T-SUM · Argoverse 2 BEV 10 Hz</span>
+    </div>
+    <div class="scoreline" aria-live="polite">
+      <span>라운드 <b id="hud-round">0/0</b></span>
+      <span>점수 <b id="hud-score">0</b></span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="stage" aria-label="BEV 화면">
+      <canvas id="bev" aria-label="자차 기준 조감도"></canvas>
+      <div class="stage-hud">
+        <span id="hud-phase" class="phase">번들 로딩 중</span>
+        <span id="hud-time" class="mono">0.0 s</span>
+        <span id="hud-speed" class="mono">0 km/h</span>
+      </div>
+      <div id="flash" class="flash" aria-hidden="true"></div>
+      <div id="dropzone" class="dropzone" hidden>
+        <p><b>bundle.json</b>을 불러오지 못했습니다.</p>
+        <p>파일을 여기로 끌어 놓거나 직접 선택하세요.</p>
+        <label class="btn ghost">번들 선택<input id="bundle-file" type="file" accept=".json,application/json" hidden></label>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <form id="setup" class="block" autocomplete="off">
+        <h2>출제 설정</h2>
+        <label class="field">
+          <span>시드</span>
+          <span class="row">
+            <input id="seed" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="2026">
+            <button id="seed-random" type="button" class="btn ghost">무작위</button>
+          </span>
+        </label>
+        <label class="field">
+          <span>모드</span>
+          <select id="mode">
+            <option value="mix">전체 혼합</option>
+            <option value="cutin">끼어들기 집중</option>
+            <option value="trap">티터치·곡선 함정 집중</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>라운드 수</span>
+          <input id="rounds" type="number" min="1" max="40" step="1" value="10">
+        </label>
+        <button id="start" type="submit" class="btn primary" disabled>시작 <kbd>Enter</kbd></button>
+        <p id="pool-info" class="hint"></p>
+      </form>
+
+      <div class="block">
+        <button id="react" type="button" class="btn react" disabled>끼어든다! <kbd>Space</kbd></button>
+        <p class="hint">옆 차가 내 차로로 들어올 것 같으면 누르세요. 실제 진입 2.5초 전부터 진입 순간까지 누르면 정답입니다.</p>
+      </div>
+
+      <div id="result" class="block result" hidden>
+        <h2 id="result-title">결과</h2>
+        <p id="result-detail" class="result-detail"></p>
+        <canvas id="timeline" aria-label="반응 시점과 모델 판정 비교 타임라인"></canvas>
+        <ul class="legend">
+          <li><i class="sw sw-window"></i>정답 구간 2.5 s</li>
+          <li><i class="sw sw-user"></i>내 반응</li>
+          <li><i class="sw sw-alarm"></i>규칙·PBL 경보</li>
+          <li><i class="sw sw-prob"></i>제안 모델 확률</li>
+        </ul>
+        <button id="next" type="button" class="btn primary">다음 <kbd>Enter</kbd></button>
+      </div>
+
+      <div id="summary" class="block summary" hidden>
+        <h2>세션 요약</h2>
+        <table>
+          <thead><tr><th></th><th>정답</th><th>놓침·지연</th><th>오반응</th><th>평균 리드</th></tr></thead>
+          <tbody id="summary-body"></tbody>
+        </table>
+        <p id="summary-seed" class="hint"></p>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="attribution">Argoverse 2.0 데이터 © 2021 Argo AI, LLC, CC BY-NC-SA 4.0 | AV2 정답 관측 궤적 기반 시뮬레이션</footer>
+  <script src="app.js"></script>
+</body>
+</html>
