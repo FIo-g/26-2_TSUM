@@ -1,0 +1,8 @@
+category,subset,count,share_pct
+curve_fp_blocked,curve,1547,90.41
+hardneg_fp_blocked,straight,25,78.12
+hardneg_fp_blocked,curve,3,100.0
+missed_cutin_fn,straight,19,12.84
+missed_cutin_fn,curve,13,46.43
+remaining_fp_curve,curve,309,100.0
+remaining_fp_straight,straight,752,100.0
