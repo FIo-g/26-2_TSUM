@@ -1190,6 +1190,7 @@ def _resolve_canonical_m3_csv(m4_dir: Path, pbl_score: Path, seed: int = 0) -> P
         [
             m4_dir / f"alarm_m3_s{seed}.csv",
             m4_dir / "alarm_m3.csv",
+            pbl_score / "out" / f"alarm_e2-p25-s{seed}.csv",
             pbl_score / f"alarm_e2-p25-s{seed}.csv",
         ],
         "canonical M3 alarm CSV",
@@ -1223,6 +1224,7 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
     m1_csv = _find_existing_file(
         [
             m4_dir / "alarm_m1.csv",
+            pbl_score / "out" / "alarm_rule_baseline.csv",
             pbl_score / "alarm_rule_baseline.csv",
             pbl_score / "out" / "baseline" / "alarm.csv",
             pbl_score / "sehyun_1202" / "alarm_baseline.csv",

@@ -388,6 +388,7 @@ def run_m4_and_roi_ablations(cfg: dict[str, Any], split: str, out_dir: Path) -> 
     if (
         _try_reuse_csv(
             [
+                pbl_score_dir / "out" / "alarm_rule_baseline.csv",
                 pbl_score_dir / "alarm_rule_baseline.csv",
                 pbl_score_dir / "out" / "baseline" / "alarm.csv",
                 pbl_score_dir / "sehyun_1202" / "alarm_baseline.csv",
@@ -404,7 +405,11 @@ def run_m4_and_roi_ablations(cfg: dict[str, Any], split: str, out_dir: Path) -> 
     m2_path = out_dir / "alarm_m2_cv.csv"
     if (
         _try_reuse_csv(
-            [pbl_score_dir / "alarm_cv.csv", pbl_score_dir / "out" / "cv" / "alarm.csv"],
+            [
+                pbl_score_dir / "out" / "alarm_cv.csv",
+                pbl_score_dir / "alarm_cv.csv",
+                pbl_score_dir / "out" / "cv" / "alarm.csv",
+            ],
             frame_df,
             m2_path,
         )
@@ -428,7 +433,11 @@ def run_m4_and_roi_ablations(cfg: dict[str, Any], split: str, out_dir: Path) -> 
     # 3. Oracle & Oracle+y_curv (FUT masked only on steps >= T or ~valid, matching alarm_score.py:75-85)
     oracle_path = out_dir / "alarm_oracle.csv"
     oracle_curv_path = out_dir / "alarm_oracle_curv.csv"
-    reused_oracle = _try_reuse_csv([pbl_score_dir / "alarm_gt.csv"], frame_df, oracle_path)
+    reused_oracle = _try_reuse_csv(
+        [pbl_score_dir / "out" / "alarm_gt.csv", pbl_score_dir / "alarm_gt.csv"],
+        frame_df,
+        oracle_path,
+    )
     oracle_alarm = reused_oracle if reused_oracle is not None else np.zeros(n, dtype=np.int8)
     oracle_curv_alarm = np.zeros(n, dtype=np.int8)
     for lo in range(0, n, _CHUNK_SIZE):
@@ -457,7 +466,14 @@ def run_m4_and_roi_ablations(cfg: dict[str, Any], split: str, out_dir: Path) -> 
         m4_path = out_dir / f"alarm_m4_s{seed}.csv"
         m4_roi_path = out_dir / f"alarm_m4_roi_s{seed}.csv"
 
-        reused_m3 = _try_reuse_csv([pbl_score_dir / f"alarm_e2-p25-s{seed}.csv"], frame_df, m3_path)
+        reused_m3 = _try_reuse_csv(
+            [
+                pbl_score_dir / "out" / f"alarm_e2-p25-s{seed}.csv",
+                pbl_score_dir / f"alarm_e2-p25-s{seed}.csv",
+            ],
+            frame_df,
+            m3_path,
+        )
         if not pred_npy.is_file():
             raise FileNotFoundError(f"Missing PBL E2 prediction array for seed {seed}: {pred_npy}")
         pred_e2 = np.load(pred_npy, mmap_mode="r")
