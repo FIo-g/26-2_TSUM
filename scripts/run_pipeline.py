@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -132,7 +133,19 @@ def _resolve_paths(cfg: dict[str, Any], tsum_root: Path) -> dict[str, Any]:
         if "alarm_val_dir" in pbl
         else pbl_data / "runs" / "a1-e2-alarm-val" / "alarm" / "val"
     )
+    resolved_pbl = dict(pbl)
+    if "repo_dir" in pbl and isinstance(pbl["repo_dir"], str):
+        resolved_pbl["repo_dir"] = str(_realpath(pbl["repo_dir"]))
+    resolved_pbl["data_root"] = str(pbl_data)
+    resolved_pbl["sehyun_dir"] = str(sehyun_dir)
+    resolved_pbl["cache_dir"] = str(cache_root)
+    resolved_pbl["av2_dir"] = str(av2_root)
+    resolved_pbl["alarm_val_dir"] = str(val_alarm_dir)
+    if "e2_ckpts" in pbl and isinstance(pbl["e2_ckpts"], (list, tuple)):
+        resolved_pbl["e2_ckpts"] = [str(_realpath(p)) for p in pbl["e2_ckpts"]]
+
     resolved_cfg = dict(cfg)
+    resolved_cfg["pbl"] = resolved_pbl
     resolved_cfg["tsum_data_root"] = str(tsum_root)
     return {
         "resolved_cfg": resolved_cfg,
@@ -145,19 +158,15 @@ def _resolve_paths(cfg: dict[str, Any], tsum_root: Path) -> dict[str, Any]:
 
 
 def _validate_dev_selection_lock(lock_path: Path) -> tuple[dict[str, Any], str]:
+    _ensure_src_on_path()
+    from tsum.schema import validate_dev_selection_lock
+
     if not lock_path.is_file():
         raise FileNotFoundError(f"Missing required dev_selection_lock.json: {lock_path}")
     raw = lock_path.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict) or data.get("selected_m6") not in {"m6a", "m6b"}:
-        raise ValueError(f"Invalid dev_selection_lock.json (missing valid 'selected_m6'): {lock_path}")
-    if "target_high_recall" in data:
-        val = data["target_high_recall"]
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-            raise ValueError(f"Invalid target_high_recall in {lock_path}: {val!r}")
-        if not (0.80 <= float(val) <= 1.0):
-            raise ValueError(f"target_high_recall out of [0.80, 1.0] in {lock_path}: {val!r}")
+    validate_dev_selection_lock(data)
     return data, sha
 
 
@@ -283,9 +292,13 @@ def _merge_past_e2_preserve_emb(past_df: Any, e2_df: Any, emb: Any) -> tuple[Any
     if e2_df.duplicated(key_cols).any() or past_df.duplicated(key_cols).any():
         raise ValueError("Duplicate KEY_COLS rows detected before past/e2 merge")
 
-    e2_base = e2_df.reset_index(drop=True)
+    e2_base = e2_df.reset_index(drop=True).copy()
     drop_cols = [c for c in past_df.columns if c in e2_base.columns and c not in key_cols]
-    past_trimmed = past_df.drop(columns=drop_cols)
+    past_trimmed = past_df.drop(columns=drop_cols).copy()
+    for df in (e2_base, past_trimmed):
+        df["seq_id"] = df["seq_id"].astype(str)
+        df["track_id"] = df["track_id"].astype(str)
+        df["timestep"] = pd.to_numeric(df["timestep"], errors="raise").astype(np.int64)
     merged = e2_base.merge(past_trimmed, on=key_cols, how="left", validate="one_to_one", sort=False, indicator="_m")
     if (merged["_m"] != "both").any():
         raise ValueError("Unmatched KEY_COLS rows between e2_df and past_df")
@@ -343,38 +356,55 @@ def _pad_predictions_to_eval_frames(
     return out
 
 
-def _build_roi_index(shard_dir: Path) -> Any:
+def _build_roi_index(shard_dir: Path, roi_cfg: dict[str, Any] | None = None) -> Any:
     import numpy as np
 
     _ensure_src_on_path()
-    from tsum.schema import OBS_STEPS, roi_mask
+    from tsum.schema import OBS_STEPS, bev_obs_mask, roi_mask
 
-    # shortcut: Track 2 병합 시 index_rows 컬럼 규약 (row, tc, slot) vs (row, t0, slot) 확인
     rel_xy = np.load(shard_dir / "rel_xy.npy", mmap_mode="r")
     valid = np.load(shard_dir / "valid.npy", mmap_mode="r")
     agent_meta = np.load(shard_dir / "agent_meta.npy", mmap_mode="r")
-    n_seq, n_slots, n_steps, _ = rel_xy.shape
-    rows_out: list[np.ndarray] = []
-    tcs_out: list[np.ndarray] = []
-    slots_out: list[np.ndarray] = []
+    meta_path = shard_dir / "meta.json"
+    veh_codes: tuple[int, ...] = (0, 4)
+    if meta_path.is_file():
+        type_names = json.loads(meta_path.read_text(encoding="utf-8")).get("type_names", [])
+        found = tuple(i for i, name in enumerate(type_names) if name in ("vehicle", "bus"))
+        if found:
+            veh_codes = found
 
-    non_frag = agent_meta[..., 1] != 0
-    for tc in range(OBS_STEPS - 1, n_steps):
-        obs_count = np.asarray(valid[:, :, tc - OBS_STEPS + 1 : tc + 1], dtype=np.int16).sum(axis=2)
-        in_roi = roi_mask(rel_xy[:, :, tc, 0], rel_xy[:, :, tc, 1], valid[:, :, tc])
-        mask = non_frag & (obs_count >= 10) & in_roi
-        r_idx, s_idx = np.nonzero(mask)
-        if len(r_idx):
-            rows_out.append(r_idx.astype(np.int64))
-            tcs_out.append(np.full(len(r_idx), tc, dtype=np.int64))
-            slots_out.append(s_idx.astype(np.int64))
+    roi_kwargs = dict(roi_cfg or {})
+    is_vehicle = np.isin(agent_meta[..., 0], veh_codes) & (agent_meta[..., 1] != 0)
+    rows_out: list[np.ndarray] = []
+    for row in range(rel_xy.shape[0]):
+        actors = is_vehicle[row]
+        if not actors.any():
+            continue
+        xy = np.asarray(rel_xy[row], dtype=np.float64)
+        val = np.asarray(valid[row], dtype=bool)
+        bev_ok = bev_obs_mask(xy, val) & actors[:, None]
+        counts = np.pad(np.cumsum(bev_ok, axis=1), ((0, 0), (1, 0)))
+        in_win = counts[:, OBS_STEPS:] - counts[:, :-OBS_STEPS]
+        xy_tc = xy[:, OBS_STEPS - 1 :]
+        in_roi = roi_mask(xy_tc[..., 0], xy_tc[..., 1], bev_ok[:, OBS_STEPS - 1 :], **roi_kwargs)
+        slot_idx, t0_idx = np.nonzero(in_roi & (in_win >= 10))
+        if slot_idx.size:
+            tc_idx = t0_idx + (OBS_STEPS - 1)
+            rows_out.append(
+                np.column_stack(
+                    [
+                        np.full(slot_idx.size, row, dtype=np.int64),
+                        tc_idx.astype(np.int64),
+                        slot_idx.astype(np.int64),
+                    ]
+                )
+            )
     if not rows_out:
         return np.zeros((0, 3), dtype=np.int64)
-    return np.column_stack([np.concatenate(rows_out), np.concatenate(tcs_out), np.concatenate(slots_out)])
+    return np.concatenate(rows_out, axis=0)
 
 
 def _get_locked_threshold(lock_data: dict[str, Any], model_key: str, op_key: str = "op_high_recall") -> float:
-    # shortcut: Track 4 병합 시 dev_selection_lock.json 임계값 키 이름 확정 확인
     candidates = [
         lock_data.get("thresholds", {}).get(model_key, {}).get(op_key)
         if isinstance(lock_data.get("thresholds"), dict)
@@ -392,34 +422,40 @@ def _get_locked_threshold(lock_data: dict[str, Any], model_key: str, op_key: str
     raise KeyError(f"Missing locked threshold for '{model_key}' ({op_key}) in dev_selection_lock.json")
 
 
-def _val_exclude_paths(sehyun_dir: Path, tsum_root: Path) -> list[Path]:
+def _val_exclude_dir(sehyun_dir: Path, tsum_root: Path) -> Path | None:
     excl_dir = _nfc_path(sehyun_dir, "채점제외목록")
-    cand = [
-        _nfc_path(excl_dir, "t_cross_44미만.csv"),
-        _nfc_path(excl_dir, "track_fragment_라벨분.csv"),
-    ]
-    paths = [p for p in cand if p.is_file()]
-    if paths:
-        return paths
+    if excl_dir.is_dir():
+        return excl_dir
     fallback = tsum_root / "labels" / "val" / "excludes"
+    return fallback if fallback.is_dir() else None
+
+
+def _val_exclude_paths(sehyun_dir: Path, tsum_root: Path) -> list[Path]:
+    excl_dir = _val_exclude_dir(sehyun_dir, tsum_root)
+    if excl_dir is None:
+        return []
     return [
         p
         for p in (
-            _nfc_path(fallback, "t_cross_44미만.csv"),
-            _nfc_path(fallback, "track_fragment_라벨분.csv"),
+            _nfc_path(excl_dir, "t_cross_44미만.csv"),
+            _nfc_path(excl_dir, "track_fragment_라벨분.csv"),
         )
         if p.is_file()
     ]
 
 
-def _build_val_eval_keys(paths: dict[str, Any], fallback_df: Any | None = None) -> Any:
+def _build_val_eval_keys(
+    paths: dict[str, Any],
+    fallback_df: Any | None = None,
+    *,
+    allow_fallback: bool = False,
+) -> Any:
     import numpy as np
     import pandas as pd
 
     _ensure_src_on_path()
     from tsum.schema import KEY_COLS, OBS_STEPS
 
-    # shortcut: Track 4/PBL val 평가 창 인덱스(5,236,156행) 포맷 병합 시 최종 대조
     val_shard = paths["cache_root"] / "val"
     index_npy = paths["val_alarm_dir"] / "index.npy"
     if index_npy.is_file() and (val_shard / "seq_ids.parquet").is_file():
@@ -427,24 +463,32 @@ def _build_val_eval_keys(paths: dict[str, Any], fallback_df: Any | None = None) 
         seq_df = pd.read_parquet(val_shard / "seq_ids.parquet")
         trk_df = pd.read_parquet(val_shard / "track_ids.parquet")
         agent_meta = np.load(val_shard / "agent_meta.npy", mmap_mode="r")
-        row_to_seq = dict(zip(seq_df["row"].astype(int), seq_df["seq_id"].map(_normalize_id)))
-        rs_to_tid = {
-            (int(r), int(s)): _normalize_id(t)
-            for r, s, t in zip(trk_df["row"], trk_df["slot"], trk_df["track_id"])
-        }
+        n_seq, n_slots = int(agent_meta.shape[0]), int(agent_meta.shape[1])
+
+        seq_lookup = np.empty(n_seq, dtype=object)
+        seq_lookup[seq_df["row"].to_numpy(dtype=np.int64)] = [_normalize_id(s) for s in seq_df["seq_id"]]
+        tid_lookup = np.empty((n_seq, n_slots), dtype=object)
+        tid_lookup[
+            trk_df["row"].to_numpy(dtype=np.int64),
+            trk_df["slot"].to_numpy(dtype=np.int64),
+        ] = [_normalize_id(t) for t in trk_df["track_id"]]
+
         r_arr = np.asarray(idx[:, 0], dtype=np.int64)
-        t_arr = np.asarray(idx[:, 1], dtype=np.int64)
+        t0_arr = np.asarray(idx[:, 1], dtype=np.int64)
         s_arr = np.asarray(idx[:, 2], dtype=np.int64)
         keep = agent_meta[r_arr, s_arr, 1] != 0
-        # PBL index.npy stores either window start t0 or decision frame tc; ensure tc >= OBS_STEPS - 1 if needed.
-        if int(t_arr.min(initial=0)) == 0:
-            t_arr = t_arr + (OBS_STEPS - 1)
-        rows = [
-            (row_to_seq[int(r)], rs_to_tid[(int(r), int(s))], int(t))
-            for r, t, s in zip(r_arr[keep].tolist(), t_arr[keep].tolist(), s_arr[keep].tolist())
-        ]
-        return pd.DataFrame(rows, columns=list(KEY_COLS))
-    if fallback_df is not None:
+        r_k = r_arr[keep]
+        tc_k = t0_arr[keep] + (OBS_STEPS - 1)
+        s_k = s_arr[keep]
+        return pd.DataFrame(
+            {
+                "seq_id": seq_lookup[r_k],
+                "track_id": tid_lookup[r_k, s_k],
+                "timestep": tc_k.astype(np.int64),
+            },
+            columns=list(KEY_COLS),
+        )
+    if allow_fallback and fallback_df is not None:
         return fallback_df[list(KEY_COLS)].drop_duplicates().reset_index(drop=True)
     raise FileNotFoundError(f"Missing evaluation index: {index_npy}")
 
@@ -465,9 +509,11 @@ def _run_labels(ctx: dict[str, Any]) -> None:
 
     tsum_root: Path = ctx["tsum_root"]
     paths = ctx["paths"]
+    cfg = ctx["cfg"]
     sehyun_dir: Path = paths["sehyun_dir"]
     av2_root: Path = paths["av2_root"]
     cache_root: Path = paths["cache_root"]
+    roi_cfg = cfg.get("roi")
 
     labels_dir = tsum_root / "labels"
     val_out = extract_split_labels(av2_root / "val", labels_dir / "val", sehyun_dir)
@@ -493,11 +539,13 @@ def _run_labels(ctx: dict[str, Any]) -> None:
             sehyun_dir / "labels_v0.3.1.csv",
             labels_dir / "val_roi_coverage.json",
             exclude_csvs=_val_exclude_paths(sehyun_dir, tsum_root),
+            roi_cfg=roi_cfg,
+            enforce=False,
         )
 
     extract_split_labels(av2_root / "train", labels_dir / "train", sehyun_dir)
     splits_dir = labels_dir / "splits"
-    split_out = build_train_fit_dev_splits(cache_root, labels_dir / "train", splits_dir)
+    split_out = build_train_fit_dev_splits(cache_root, labels_dir / "train", splits_dir, roi_cfg=roi_cfg)
     dev_early_src = Path(split_out["dev_exclude_early"])
     dev_early_alias = splits_dir / "dev_exclude_early.csv"
     if dev_early_src.is_file() and dev_early_src.resolve() != dev_early_alias.resolve():
@@ -519,6 +567,7 @@ def _run_m4_past(ctx: dict[str, Any]) -> None:
     cfg = ctx["cfg"]
     resolved_cfg = paths["resolved_cfg"]
     cache_root: Path = paths["cache_root"]
+    roi_cfg = cfg.get("roi")
 
     run_m4_and_roi_ablations(resolved_cfg, split=cfg["split"]["val_split"], out_dir=tsum_root / "eval" / "val" / "m4")
 
@@ -528,8 +577,40 @@ def _run_m4_past(ctx: dict[str, Any]) -> None:
     shards.append(cfg["split"]["val_split"])
     for shard in shards:
         shard_dir = cache_root / shard
-        roi_index = _build_roi_index(shard_dir)
-        build_past_feature_table(shard_dir, roi_index, past_dir / f"features_past_{shard}.parquet")
+        roi_index = _build_roi_index(shard_dir, roi_cfg=roi_cfg)
+        build_past_feature_table(shard_dir, roi_index, past_dir / f"features_past_{shard}.parquet", roi_cfg=roi_cfg)
+
+
+def _concat_embs_to_memmap(emb_paths: list[Path], out_path: Path, chunk_rows: int = 200_000) -> Path:
+    import numpy as np
+
+    shapes: list[tuple[int, int]] = []
+    for p in emb_paths:
+        mm = np.load(p, mmap_mode="r")
+        if mm.ndim != 2 or mm.dtype != np.float16:
+            raise ValueError(f"Expected 2D float16 embedding at {p}, got shape={mm.shape}, dtype={mm.dtype}")
+        shapes.append((int(mm.shape[0]), int(mm.shape[1])))
+        del mm
+    if not shapes:
+        raise ValueError("Cannot concatenate empty embedding list")
+    d_model = shapes[0][1]
+    if any(d != d_model for _, d in shapes):
+        raise ValueError(f"Embedding dim mismatch across shards: {shapes}")
+    total_rows = sum(n for n, _ in shapes)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dst = np.lib.format.open_memmap(out_path, mode="w+", dtype=np.float16, shape=(total_rows, d_model))
+    offset = 0
+    for p, (n_rows, _) in zip(emb_paths, shapes):
+        mm = np.load(p, mmap_mode="r")
+        for lo in range(0, n_rows, chunk_rows):
+            hi = min(n_rows, lo + chunk_rows)
+            dst[offset + lo : offset + hi] = mm[lo:hi]
+        offset += n_rows
+        del mm
+    dst.flush()
+    del dst
+    return out_path
 
 
 def _run_e2_m6a(ctx: dict[str, Any]) -> None:
@@ -544,15 +625,19 @@ def _run_e2_m6a(ctx: dict[str, Any]) -> None:
     cfg = ctx["cfg"]
     resolved_cfg = paths["resolved_cfg"]
     cache_root: Path = paths["cache_root"]
+    roi_cfg = cfg.get("roi")
     past_dir = tsum_root / "features" / "past"
     e2_dir = tsum_root / "features" / "e2"
+    merged_dir = tsum_root / "features" / "merged"
+    shard_merged_dir = merged_dir / "shards"
     e2_dir.mkdir(parents=True, exist_ok=True)
+    shard_merged_dir.mkdir(parents=True, exist_ok=True)
 
     fit_shards = [f"train-{p}" for p in cfg["split"]["fit_prefixes"]]
     dev_shards = [f"train-{p}" for p in cfg["split"]["dev_prefixes"]]
     val_shards = [cfg["split"]["val_split"]]
 
-    merged_parts: dict[str, tuple[list[pd.DataFrame], list[np.ndarray]]] = {
+    group_shards: dict[str, tuple[list[Path], list[Path]]] = {
         "fit": ([], []),
         "dev": ([], []),
         "val": ([], []),
@@ -562,15 +647,26 @@ def _run_e2_m6a(ctx: dict[str, Any]) -> None:
         **{s: "dev" for s in dev_shards},
         **{s: "val" for s in val_shards},
     }
+    dev_m3_dir = tsum_root / "eval" / "dev"
     for shard, grp in shard_to_group.items():
-        roi_index = _build_roi_index(cache_root / shard)
-        e2_pq, emb_npy = extract_e2(resolved_cfg, shard, roi_index, e2_dir, device=ctx["device"])
+        roi_index = _build_roi_index(cache_root / shard, roi_cfg=roi_cfg)
+        e2_pq, emb_npy = extract_e2(
+            resolved_cfg,
+            shard,
+            roi_index,
+            e2_dir,
+            device=ctx["device"],
+            dev_m3_out_dir=dev_m3_dir if grp == "dev" else None,
+        )
         past_df = pd.read_parquet(past_dir / f"features_past_{shard}.parquet")
         e2_df = pd.read_parquet(e2_pq)
-        emb = np.load(emb_npy)
-        merged_df, aligned_emb = _merge_past_e2_preserve_emb(past_df, e2_df, emb)
-        merged_parts[grp][0].append(merged_df)
-        merged_parts[grp][1].append(aligned_emb)
+        emb_mm = np.load(emb_npy, mmap_mode="r")
+        merged_df, _ = _merge_past_e2_preserve_emb(past_df, e2_df, emb_mm)
+        shard_pq = shard_merged_dir / f"merged_{shard}.parquet"
+        merged_df.to_parquet(shard_pq, index=False)
+        group_shards[grp][0].append(shard_pq)
+        group_shards[grp][1].append(Path(emb_npy))
+        del past_df, e2_df, merged_df, emb_mm
         gc.collect()
         try:
             import torch
@@ -580,26 +676,32 @@ def _run_e2_m6a(ctx: dict[str, Any]) -> None:
         except ImportError:
             pass
 
-    fit_df = pd.concat(merged_parts["fit"][0], ignore_index=True)
-    fit_emb = np.concatenate(merged_parts["fit"][1], axis=0).astype(np.float16, copy=False)
-    dev_df = pd.concat(merged_parts["dev"][0], ignore_index=True)
-    dev_emb = np.concatenate(merged_parts["dev"][1], axis=0).astype(np.float16, copy=False)
-    val_df = pd.concat(merged_parts["val"][0], ignore_index=True)
-    val_emb = np.concatenate(merged_parts["val"][1], axis=0).astype(np.float16, copy=False)
+    seq_sets: dict[str, set[str]] = {}
+    for grp in ("fit", "dev", "val"):
+        pq_list, emb_list = group_shards[grp]
+        grp_df = pd.concat([pd.read_parquet(p) for p in pq_list], ignore_index=True)
+        seq_sets[grp] = set(grp_df["seq_id"].map(_normalize_id))
+        grp_df.to_parquet(merged_dir / f"{grp}_features.parquet", index=False)
+        del grp_df
+        _concat_embs_to_memmap(emb_list, merged_dir / f"{grp}_emb.npy")
+        gc.collect()
 
-    fit_seqs = set(fit_df["seq_id"].map(_normalize_id))
-    dev_seqs = set(dev_df["seq_id"].map(_normalize_id))
-    val_seqs = set(val_df["seq_id"].map(_normalize_id))
-    if not (fit_seqs.isdisjoint(dev_seqs) and fit_seqs.isdisjoint(val_seqs) and dev_seqs.isdisjoint(val_seqs)):
+    if not (
+        seq_sets["fit"].isdisjoint(seq_sets["dev"])
+        and seq_sets["fit"].isdisjoint(seq_sets["val"])
+        and seq_sets["dev"].isdisjoint(seq_sets["val"])
+    ):
         raise ValueError("Scenario leakage detected across fit/dev/val feature tables")
 
-    merged_dir = tsum_root / "features" / "merged"
-    merged_dir.mkdir(parents=True, exist_ok=True)
-    fit_df.to_parquet(merged_dir / "fit_features.parquet", index=False)
-    dev_df.to_parquet(merged_dir / "dev_features.parquet", index=False)
-    val_df.to_parquet(merged_dir / "val_features.parquet", index=False)
+    fit_df = pd.read_parquet(merged_dir / "fit_features.parquet")
+    dev_df = pd.read_parquet(merged_dir / "dev_features.parquet")
+    val_df = pd.read_parquet(merged_dir / "val_features.parquet")
+    fit_emb = np.load(merged_dir / "fit_emb.npy", mmap_mode="r")
+    dev_emb = np.load(merged_dir / "dev_emb.npy", mmap_mode="r")
+    val_emb = np.load(merged_dir / "val_emb.npy", mmap_mode="r")
 
-    train_m6a(
+    m6a_dir = tsum_root / "runs" / "m6a"
+    m6a_out = train_m6a(
         fit_df,
         fit_emb,
         tsum_root / "labels" / "splits" / "labels_fit.csv",
@@ -607,10 +709,39 @@ def _run_e2_m6a(ctx: dict[str, Any]) -> None:
         dev_emb,
         val_df,
         val_emb,
-        tsum_root / "runs" / "m6a",
+        m6a_dir,
+        hardneg_fit_csv=tsum_root / "labels" / "splits" / "hardneg_fit.csv",
+        neg_ratio=int(cfg["eval"]["neg_ratio"]),
         seeds=tuple(int(s) for s in cfg["eval"]["seeds"]),
         n_folds=int(cfg["eval"]["n_folds"]),
+        epochs=int(cfg["eval"].get("epochs", 20)),
+        device=ctx["device"],
     )
+    _atomic_write_json(
+        m6a_dir / "m6a_paths.json",
+        {k: str(Path(v)) for k, v in m6a_out.items()},
+    )
+    del fit_df, dev_df, val_df, fit_emb, dev_emb, val_emb
+    gc.collect()
+
+
+def _read_m6a_paths(tsum_root: Path) -> dict[str, Path]:
+    m6a_dir = tsum_root / "runs" / "m6a"
+    paths_json = m6a_dir / "m6a_paths.json"
+    if paths_json.is_file():
+        data = json.loads(paths_json.read_text(encoding="utf-8"))
+        return {k: Path(v) for k, v in data.items()}
+    out: dict[str, Path] = {}
+    for key, cands in (
+        ("oof_fit", (m6a_dir / "m6a_oof_fit.parquet", m6a_dir / "oof_fit.parquet")),
+        ("pred_dev", (m6a_dir / "m6a_pred_dev.parquet", m6a_dir / "pred_dev.parquet")),
+        ("pred_val", (m6a_dir / "m6a_pred_val.parquet", m6a_dir / "pred_val.parquet")),
+    ):
+        found = next((p for p in cands if p.is_file()), None)
+        if found is None:
+            raise FileNotFoundError(f"Missing M6-A artifact '{key}' under {m6a_dir}")
+        out[key] = found
+    return out
 
 
 def _join_m6a_prob(feat_df: Any, prob_df: Any) -> Any:
@@ -671,6 +802,7 @@ def _run_seed_averaged_lgbm(
 
 
 def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
+    import numpy as np
     import pandas as pd
 
     train_m5 = _load_callable("tsum.models.m5_lgbm", "train_and_predict_m5")
@@ -684,16 +816,19 @@ def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
     sehyun_dir: Path = paths["sehyun_dir"]
     splits_dir = tsum_root / "labels" / "splits"
     merged_dir = tsum_root / "features" / "merged"
-    m6a_dir = tsum_root / "runs" / "m6a"
+    m6a_paths = _read_m6a_paths(tsum_root)
 
     fit_base = pd.read_parquet(merged_dir / "fit_features.parquet")
     dev_base = pd.read_parquet(merged_dir / "dev_features.parquet")
     val_base = pd.read_parquet(merged_dir / "val_features.parquet")
-    fit_df = _join_m6a_prob(fit_base, pd.read_parquet(m6a_dir / "oof_fit.parquet"))
-    dev_df = _join_m6a_prob(dev_base, pd.read_parquet(m6a_dir / "pred_dev.parquet"))
-    val_df = _join_m6a_prob(val_base, pd.read_parquet(m6a_dir / "pred_val.parquet"))
+    fit_df = _join_m6a_prob(fit_base, pd.read_parquet(m6a_paths["oof_fit"]))
+    dev_df = _join_m6a_prob(dev_base, pd.read_parquet(m6a_paths["pred_dev"]))
+    val_df = _join_m6a_prob(val_base, pd.read_parquet(m6a_paths["pred_val"]))
+    del fit_base, dev_base, val_base
+    gc.collect()
 
     seeds = tuple(int(s) for s in cfg["eval"]["seeds"])
+    neg_ratio = int(cfg["eval"]["neg_ratio"])
     labels_fit = splits_dir / "labels_fit.csv"
     hardneg_fit = splits_dir / "hardneg_fit.csv"
     labels_dev = splits_dir / "labels_dev.csv"
@@ -706,7 +841,15 @@ def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
     dev_excludes = [p for p in (dev_early, splits_dir / "dev_exclude_frag.csv") if p is not None and p.is_file()]
 
     m5_dev_pq, _ = _run_seed_averaged_lgbm(
-        train_m5, seeds, fit_df, labels_fit, hardneg_fit, dev_df, val_df, tsum_root / "runs" / "m5", {}
+        train_m5,
+        seeds,
+        fit_df,
+        labels_fit,
+        hardneg_fit,
+        dev_df,
+        val_df,
+        tsum_root / "runs" / "m5",
+        {"neg_ratio": neg_ratio},
     )
     m6b_dev_pq, _ = _run_seed_averaged_lgbm(
         train_m6b,
@@ -717,9 +860,9 @@ def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
         dev_df,
         val_df,
         tsum_root / "runs" / "m6b",
-        {"include_m6a_oof": True},
+        {"include_m6a_oof": True, "neg_ratio": neg_ratio},
     )
-    _run_seed_averaged_lgbm(
+    m6b_no_oof_dev_pq, _ = _run_seed_averaged_lgbm(
         train_m6b,
         seeds,
         fit_df,
@@ -728,28 +871,43 @@ def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
         dev_df,
         val_df,
         tsum_root / "runs" / "m6b_no_oof",
-        {"include_m6a_oof": False},
+        {"include_m6a_oof": False, "neg_ratio": neg_ratio},
     )
+    del fit_df, dev_df, val_df
+    gc.collect()
 
     if ctx["dev_m3_recall"] is not None:
         dev_m3_recall = float(ctx["dev_m3_recall"])
     else:
-        m3_dev_csv = tsum_root / "eval" / "dev" / "alarm_m3_dev.csv"
-        if not m3_dev_csv.is_file():
-            raise RuntimeError(
-                f"Missing dev_m3_recall: supply --dev-m3-recall or create {m3_dev_csv}"
-            )
-        m3_score = score_alarm_table(labels_dev, _read_table(m3_dev_csv), dev_excludes, hardneg_dev, sehyun_dir)
-        dev_m3_recall = float(m3_score["event"]["recall"])
+        dev_eval_dir = tsum_root / "eval" / "dev"
+        seed_csvs = [dev_eval_dir / f"alarm_m3_dev_s{s}.csv" for s in seeds if (dev_eval_dir / f"alarm_m3_dev_s{s}.csv").is_file()]
+        if seed_csvs:
+            recalls: list[float] = []
+            for csv_path in seed_csvs:
+                m3_score = score_alarm_table(labels_dev, _read_table(csv_path), dev_excludes, hardneg_dev, sehyun_dir)
+                rec = m3_score["event"]["recall"]
+                if rec is None:
+                    raise RuntimeError(f"M3 dev recall is None for {csv_path}")
+                recalls.append(float(rec))
+            dev_m3_recall = float(np.mean(recalls))
+        else:
+            m3_dev_csv = dev_eval_dir / "alarm_m3_dev.csv"
+            if not m3_dev_csv.is_file():
+                raise RuntimeError(
+                    f"Missing dev_m3_recall: supply --dev-m3-recall or create {dev_eval_dir}/alarm_m3_dev_s*.csv"
+                )
+            m3_score = score_alarm_table(labels_dev, _read_table(m3_dev_csv), dev_excludes, hardneg_dev, sehyun_dir)
+            dev_m3_recall = float(m3_score["event"]["recall"])
     if not math.isfinite(dev_m3_recall) or not (0.0 <= dev_m3_recall <= 1.0):
         raise ValueError(f"Invalid dev_m3_recall: {dev_m3_recall!r}")
 
-    m6a_dev_df = _normalize_prob_df(pd.read_parquet(m6a_dir / "pred_dev.parquet"), target_col="prob")
+    m6a_dev_df = _normalize_prob_df(pd.read_parquet(m6a_paths["pred_dev"]), target_col="prob")
     select_m6(
         {
             "m5": pd.read_parquet(m5_dev_pq),
             "m6a": m6a_dev_df,
             "m6b": pd.read_parquet(m6b_dev_pq),
+            "m6b_no_oof": pd.read_parquet(m6b_no_oof_dev_pq),
         },
         dev_m3_recall=dev_m3_recall,
         labels_csv=labels_dev,
@@ -760,75 +918,253 @@ def _run_train_lgbm_dev(ctx: dict[str, Any]) -> None:
     )
 
 
+def _aggregate_seed_subset_rows(label: str, per_seed_rows: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    import numpy as np
+
+    if not per_seed_rows:
+        return []
+    n_seeds = len(per_seed_rows)
+    subsets = [r["subset"] for r in per_seed_rows[0]]
+    std_cols = ("event_recall", "event_precision", "event_n_false_alarm_episodes", "lead_mean")
+    ci_cols = {
+        "event_recall_ci_lo",
+        "event_recall_ci_hi",
+        "event_precision_ci_lo",
+        "event_precision_ci_hi",
+        "false_alarms_ci_lo",
+        "false_alarms_ci_hi",
+    }
+    agg_rows: list[dict[str, Any]] = []
+    for s_idx, subset in enumerate(subsets):
+        seed_recs = [rows[s_idx] for rows in per_seed_rows]
+        assert all(r["subset"] == subset for r in seed_recs)
+        merged: dict[str, Any] = {"model": label, "subset": subset}
+        for key, first_val in seed_recs[0].items():
+            if key in ("model", "subset"):
+                continue
+            if key in ci_cols:
+                merged[key] = first_val
+                continue
+            vals = [r.get(key) for r in seed_recs]
+            num_vals = [float(v) for v in vals if v is not None and not isinstance(v, bool) and math.isfinite(float(v))]
+            if len(num_vals) == len(vals) and num_vals:
+                merged[key] = float(np.mean(num_vals))
+            else:
+                merged[key] = None if all(v is None for v in vals) else first_val
+        for col in std_cols:
+            vals = [r.get(col) for r in seed_recs]
+            num_vals = [float(v) for v in vals if v is not None and not isinstance(v, bool) and math.isfinite(float(v))]
+            if len(num_vals) == len(vals) and num_vals:
+                merged[f"{col}_std"] = float(np.std(num_vals, ddof=1)) if n_seeds > 1 else 0.0
+            else:
+                merged[f"{col}_std"] = None
+        agg_rows.append(merged)
+    return agg_rows
+
+
+def _sync_files(src_paths: list[Path], dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in src_paths:
+        if src.is_file():
+            shutil.copy2(src, dst_dir / src.name)
+
+
 def _run_val_freeze(ctx: dict[str, Any]) -> None:
     import pandas as pd
 
-    score_alarm_table = _load_callable("tsum.eval.metrics_adapter", "score_alarm_table")
     compute_pr_curve = _load_callable("tsum.eval.pr_curve", "compute_episode_pr_curve")
+    eval_subsets = _load_callable("tsum.eval.operating_point", "evaluate_model_subsets")
     gen_tables_figs = _load_callable("tsum.eval.operating_point", "generate_final_tables_and_figures")
 
     tsum_root: Path = ctx["tsum_root"]
     paths = ctx["paths"]
+    cfg = ctx["cfg"]
     sehyun_dir: Path = paths["sehyun_dir"]
+    val_shard = paths["cache_root"] / "val"
     eval_val_dir = tsum_root / "eval" / "val"
+    m4_dir = eval_val_dir / "m4"
     eval_val_dir.mkdir(parents=True, exist_ok=True)
 
     lock_path = tsum_root / "eval" / "dev_selection_lock.json"
     lock_data, lock_sha = _validate_dev_selection_lock(lock_path)
     ctx["lock_sha256"] = lock_sha
     selected_m6 = lock_data["selected_m6"]
+    seeds = tuple(int(s) for s in cfg["eval"]["seeds"])
+    n_boot = int(cfg["eval"].get("n_boot", 1000))
 
-    thr_m5 = _get_locked_threshold(lock_data, "m5", "op_high_recall")
-    thr_m6 = _get_locked_threshold(lock_data, selected_m6, "op_high_recall")
-
-    m5_raw = _normalize_prob_df(pd.read_parquet(tsum_root / "runs" / "m5" / "pred_val_mean.parquet"), "prob")
-    m6_src = (
-        tsum_root / "runs" / "m6a" / "pred_val.parquet"
-        if selected_m6 == "m6a"
-        else tsum_root / "runs" / "m6b" / "pred_val_mean.parquet"
+    thr_m5_hr = _get_locked_threshold(lock_data, "m5", "op_high_recall")
+    thr_m5_bal = _get_locked_threshold(lock_data, "m5", "op_balanced")
+    thr_m6_hr = _get_locked_threshold(lock_data, selected_m6, "op_high_recall")
+    thr_m6_bal = _get_locked_threshold(lock_data, selected_m6, "op_balanced")
+    thr_m6b_no_oof_hr = (
+        _get_locked_threshold(lock_data, "m6b_no_oof", "op_high_recall")
+        if "m6b_no_oof" in lock_data.get("thresholds", {})
+        else thr_m6_hr
     )
+
+    m6a_paths = _read_m6a_paths(tsum_root)
+    m5_raw = _normalize_prob_df(pd.read_parquet(tsum_root / "runs" / "m5" / "pred_val_mean.parquet"), "prob")
+    m6_src = m6a_paths["pred_val"] if selected_m6 == "m6a" else tsum_root / "runs" / "m6b" / "pred_val_mean.parquet"
     m6_raw = _normalize_prob_df(pd.read_parquet(m6_src), "prob")
+    m6b_no_oof_pq = tsum_root / "runs" / "m6b_no_oof" / "pred_val_mean.parquet"
+    m6b_no_oof_raw = _normalize_prob_df(pd.read_parquet(m6b_no_oof_pq), "prob") if m6b_no_oof_pq.is_file() else None
 
-    ref_keys = _build_val_eval_keys(paths, fallback_df=m6_raw)
-    m5_full = _pad_predictions_to_eval_frames(m5_raw, ref_keys, prob_col="prob", threshold=thr_m5)
-    m6_full = _pad_predictions_to_eval_frames(m6_raw, ref_keys, prob_col="prob", threshold=thr_m6)
+    ref_keys = _build_val_eval_keys(paths)
+    m5_hr_full = _pad_predictions_to_eval_frames(m5_raw, ref_keys, prob_col="prob", threshold=thr_m5_hr)
+    m5_bal_full = m5_hr_full[["seq_id", "track_id", "timestep"]].assign(
+        alarm=(m5_hr_full["prob"].to_numpy() >= float(thr_m5_bal)).astype("int8")
+    )
+    m6_hr_full = _pad_predictions_to_eval_frames(m6_raw, ref_keys, prob_col="prob", threshold=thr_m6_hr)
+    m6_bal_full = m6_hr_full[["seq_id", "track_id", "timestep"]].assign(
+        alarm=(m6_hr_full["prob"].to_numpy() >= float(thr_m6_bal)).astype("int8")
+    )
+    m6b_no_oof_full = (
+        _pad_predictions_to_eval_frames(m6b_no_oof_raw, ref_keys, prob_col="prob", threshold=thr_m6b_no_oof_hr)
+        if m6b_no_oof_raw is not None
+        else None
+    )
 
-    m5_alarm_csv = eval_val_dir / "val_m5_alarm.csv"
-    m6_alarm_csv = eval_val_dir / "val_m6_alarm.csv"
-    m6_prob_pq = eval_val_dir / "val_m6_prob.parquet"
-    m5_prob_pq = eval_val_dir / "val_m5_prob.parquet"
-    m5_full[["seq_id", "track_id", "timestep", "alarm"]].to_csv(m5_alarm_csv, index=False)
-    m6_full[["seq_id", "track_id", "timestep", "alarm"]].to_csv(m6_alarm_csv, index=False)
-    m5_full[["seq_id", "track_id", "timestep", "prob"]].to_parquet(m5_prob_pq, index=False)
-    m6_full[["seq_id", "track_id", "timestep", "prob"]].to_parquet(m6_prob_pq, index=False)
+    m5_hr_full[["seq_id", "track_id", "timestep", "alarm"]].to_csv(eval_val_dir / "val_m5_alarm.csv", index=False)
+    m5_bal_full.to_csv(eval_val_dir / "val_m5_bal_alarm.csv", index=False)
+    m5_hr_full[["seq_id", "track_id", "timestep", "prob"]].to_parquet(eval_val_dir / "val_m5_prob.parquet", index=False)
+    m6_hr_full[["seq_id", "track_id", "timestep", "alarm"]].to_csv(eval_val_dir / "val_m6_alarm.csv", index=False)
+    m6_bal_full.to_csv(eval_val_dir / "val_m6_bal_alarm.csv", index=False)
+    m6_hr_full[["seq_id", "track_id", "timestep", "prob"]].to_parquet(eval_val_dir / "val_m6_prob.parquet", index=False)
+    if m6b_no_oof_full is not None:
+        m6b_no_oof_full[["seq_id", "track_id", "timestep", "alarm"]].to_csv(
+            eval_val_dir / "val_m6b_no_oof_alarm.csv", index=False
+        )
+        m6b_no_oof_full[["seq_id", "track_id", "timestep", "prob"]].to_parquet(
+            eval_val_dir / "val_m6b_no_oof_prob.parquet", index=False
+        )
 
     val_labels = sehyun_dir / "labels_v0.3.1.csv"
     val_hardneg = _nfc_path(sehyun_dir, "어려운음성목록.csv")
+    val_excl_dir = _val_exclude_dir(sehyun_dir, tsum_root)
     val_excludes = _val_exclude_paths(sehyun_dir, tsum_root)
 
-    curves: dict[str, Any] = {}
     summary_rows: list[dict[str, Any]] = []
-    for name, df_full in (("m5", m5_full), (selected_m6, m6_full)):
-        res = score_alarm_table(val_labels, df_full[["seq_id", "track_id", "timestep", "alarm"]], val_excludes, val_hardneg, sehyun_dir)
-        curve_df, auc_env, _ = compute_pr_curve(
-            val_labels, df_full[["seq_id", "track_id", "timestep", "prob"]], val_excludes, val_hardneg, sehyun_dir
+    per_seed_records: list[dict[str, Any]] = []
+
+    for label, csv_path in (
+        ("M1", m4_dir / "alarm_m1.csv"),
+        ("M2", m4_dir / "alarm_m2_cv.csv"),
+        ("Oracle", m4_dir / "alarm_oracle.csv"),
+        ("Oracle+y_curv", m4_dir / "alarm_oracle_curv.csv"),
+    ):
+        if csv_path.is_file():
+            print(f"[val_freeze] evaluating {label}", flush=True)
+            summary_rows.extend(
+                eval_subsets(
+                    label,
+                    _read_table(csv_path),
+                    None,
+                    val_shard,
+                    val_labels,
+                    val_excl_dir,
+                    val_hardneg,
+                    sehyun_dir,
+                    with_ci=True,
+                    n_boot=n_boot,
+                )
+            )
+
+    for label, stem in (
+        ("M3", "alarm_m3"),
+        ("M3+ROI", "alarm_m3_roi"),
+        ("M4", "alarm_m4"),
+        ("M4+ROI", "alarm_m4_roi"),
+    ):
+        seed_results: list[list[dict[str, Any]]] = []
+        for idx_s, seed in enumerate(seeds):
+            csv_path = m4_dir / f"{stem}_s{seed}.csv"
+            if not csv_path.is_file():
+                continue
+            print(f"[val_freeze] evaluating {label} (seed {seed})", flush=True)
+            rows_s = eval_subsets(
+                f"{label}_s{seed}",
+                _read_table(csv_path),
+                None,
+                val_shard,
+                val_labels,
+                val_excl_dir,
+                val_hardneg,
+                sehyun_dir,
+                with_ci=(idx_s == 0),
+                n_boot=n_boot,
+            )
+            seed_results.append(rows_s)
+            per_seed_records.extend(rows_s)
+        if seed_results:
+            summary_rows.extend(_aggregate_seed_subset_rows(label, seed_results))
+
+    prob_eval_specs: list[tuple[str, Any, Any | None]] = [
+        (
+            "M5 @ Op-HighRecall",
+            m5_hr_full[["seq_id", "track_id", "timestep", "alarm"]],
+            m5_hr_full[["seq_id", "track_id", "timestep", "prob"]],
+        ),
+        ("M5 @ Op-Balanced", m5_bal_full, None),
+        (
+            f"M6 ({selected_m6}) @ Op-HighRecall",
+            m6_hr_full[["seq_id", "track_id", "timestep", "alarm"]],
+            m6_hr_full[["seq_id", "track_id", "timestep", "prob"]],
+        ),
+        (f"M6 ({selected_m6}) @ Op-Balanced", m6_bal_full, None),
+    ]
+    if m6b_no_oof_full is not None:
+        prob_eval_specs.append(
+            (
+                "M6-B (no OOF)",
+                m6b_no_oof_full[["seq_id", "track_id", "timestep", "alarm"]],
+                m6b_no_oof_full[["seq_id", "track_id", "timestep", "prob"]],
+            )
         )
-        curves[name] = curve_df
-        ev = res.get("event", {})
-        lt = res.get("lead_time_s", {})
-        summary_rows.append({
-            "model": name,
-            "subset": "main",
-            "event_recall": ev.get("recall"),
-            "event_precision": ev.get("precision"),
-            "event_n_false_alarm_episodes": ev.get("n_false_alarm_episodes"),
-            "lead_mean": lt.get("mean"),
-            "pr_auc_env": auc_env,
-        })
+
+    for label, alarm_df, prob_df in prob_eval_specs:
+        print(f"[val_freeze] evaluating {label}", flush=True)
+        summary_rows.extend(
+            eval_subsets(
+                label,
+                alarm_df,
+                prob_df,
+                val_shard,
+                val_labels,
+                val_excl_dir,
+                val_hardneg,
+                sehyun_dir,
+                with_ci=True,
+                n_boot=n_boot,
+            )
+        )
+
+    curves: dict[str, Any] = {}
+    for curve_name, prob_tbl in (
+        ("M5", m5_raw[["seq_id", "track_id", "timestep", "prob"]]),
+        (f"M6 ({selected_m6})", m6_raw[["seq_id", "track_id", "timestep", "prob"]]),
+        *(
+            [("M6-B (no OOF)", m6b_no_oof_raw[["seq_id", "track_id", "timestep", "prob"]])]
+            if m6b_no_oof_raw is not None
+            else []
+        ),
+    ):
+        cdf, _, _ = compute_pr_curve(val_labels, prob_tbl, val_excludes, val_hardneg, sehyun_dir)
+        curves[curve_name] = cdf
+
+    if per_seed_records:
+        pd.DataFrame(per_seed_records).to_csv(eval_val_dir / "val_eval_per_seed.csv", index=False)
 
     summary_csv = eval_val_dir / "val_eval_summary.csv"
     pd.DataFrame(summary_rows).to_csv(summary_csv, index=False)
-    gen_tables_figs(summary_csv, curves, eval_val_dir / "tables", eval_val_dir / "figures")
+    written = gen_tables_figs(summary_csv, curves, eval_val_dir / "tables", eval_val_dir / "figures")
+
+    results_dir: Path | None = ctx.get("results_dir")
+    if results_dir is not None:
+        table_files = [p for p in written if p.parent.name == "tables"]
+        fig_files = [p for p in written if p.parent.name == "figures"]
+        _sync_files(table_files, results_dir / "tables")
+        _sync_files(fig_files, results_dir / "figures")
+
     _atomic_write_json(
         tsum_root / "eval" / "val_freeze_summary.json",
         {
@@ -836,6 +1172,7 @@ def _run_val_freeze(ctx: dict[str, Any]) -> None:
             "selected_m6": selected_m6,
             "dev_selection_lock_sha256": lock_sha,
             "summary_csv": str(summary_csv),
+            "n_summary_rows": len(summary_rows),
         },
     )
 
@@ -845,6 +1182,18 @@ def _find_existing_file(candidates: list[Path], label: str) -> Path:
         if path.is_file():
             return path
     raise FileNotFoundError(f"Missing required {label}; checked: {[str(p) for p in candidates]}")
+
+
+def _resolve_canonical_m3_csv(m4_dir: Path, pbl_score: Path, seed: int = 0) -> Path:
+    """Resolve canonical un-gated M3 alarm CSV; NEVER fall back to ROI-gated M3+ROI files."""
+    return _find_existing_file(
+        [
+            m4_dir / f"alarm_m3_s{seed}.csv",
+            m4_dir / "alarm_m3.csv",
+            pbl_score / f"alarm_e2-p25-s{seed}.csv",
+        ],
+        "canonical M3 alarm CSV",
+    )
 
 
 def _run_post_analysis(ctx: dict[str, Any]) -> None:
@@ -863,6 +1212,7 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
     pbl_score = sehyun_dir.parent
     val_shard = paths["cache_root"] / "val"
     eval_val_dir = tsum_root / "eval" / "val"
+    m4_dir = eval_val_dir / "m4"
 
     freeze_path = tsum_root / "eval" / "val_freeze_summary.json"
     if not freeze_path.is_file():
@@ -872,20 +1222,14 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
 
     m1_csv = _find_existing_file(
         [
-            eval_val_dir / "m4" / "alarm_m1.csv",
+            m4_dir / "alarm_m1.csv",
+            pbl_score / "alarm_rule_baseline.csv",
             pbl_score / "out" / "baseline" / "alarm.csv",
             pbl_score / "sehyun_1202" / "alarm_baseline.csv",
         ],
         "M1 baseline alarm CSV",
     )
-    m3_csv = _find_existing_file(
-        [
-            eval_val_dir / "m4" / "alarm_m3.csv",
-            eval_val_dir / "m4" / "alarm_m3_roi.csv",
-            pbl_score / "out" / "e2" / "alarm.csv",
-        ],
-        "M3 alarm CSV",
-    )
+    m3_csv = _resolve_canonical_m3_csv(m4_dir, pbl_score, seed=0)
 
     m5_prob = _normalize_prob_df(pd.read_parquet(eval_val_dir / "val_m5_prob.parquet"), "prob")
     m5_alarm = _read_table(eval_val_dir / "val_m5_alarm.csv")
@@ -901,7 +1245,7 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
     val_hardneg = _nfc_path(sehyun_dir, "어려운음성목록.csv")
     val_excludes = _val_exclude_paths(sehyun_dir, tsum_root)
 
-    _, cases_path = classify_cases(
+    tax_path, cases_path = classify_cases(
         val_shard,
         val_labels,
         val_hardneg,
@@ -930,7 +1274,32 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
             validate="one_to_one",
         ),
     }
-    plot_cases(cases_path, val_shard, model_preds, post_dir / "figures" / "cases", max_per_category=3)
+    raw_thresholds = {
+        "M5": {
+            "high_recall": _get_locked_threshold(lock_data, "m5", "op_high_recall"),
+            "balanced": _get_locked_threshold(lock_data, "m5", "op_balanced"),
+        },
+        "M6": {
+            "high_recall": _get_locked_threshold(lock_data, selected_m6, "op_high_recall"),
+            "balanced": _get_locked_threshold(lock_data, selected_m6, "op_balanced"),
+        },
+    }
+    case_pngs = plot_cases(
+        cases_path,
+        val_shard,
+        model_preds,
+        post_dir / "figures" / "cases",
+        max_per_category=3,
+        thresholds=raw_thresholds,
+    )
+
+    raw_cals = lock_data.get("platt_calibrators") or {}
+    webapp_cals: dict[str, dict[str, float]] = {}
+    if "m5" in raw_cals:
+        webapp_cals["M5"] = raw_cals["m5"]
+    if selected_m6 in raw_cals:
+        webapp_cals["M6"] = raw_cals[selected_m6]
+
     export_bundle(
         val_shard,
         val_labels,
@@ -941,10 +1310,24 @@ def _run_post_analysis(ctx: dict[str, Any]) -> None:
         model_info={
             "M1": {"label": "M1 (Rule Baseline)"},
             "M3": {"label": "M3 (PBL E2 + Rule)"},
-            "M5": {"label": "M5 (Past-Only LGBM)", "threshold": _get_locked_threshold(lock_data, "m5", "op_high_recall")},
-            "M6": {"label": f"M6 ({selected_m6})", "threshold": _get_locked_threshold(lock_data, selected_m6, "op_high_recall")},
+            "M5": {
+                "label": "M5 (Past-Only LGBM)",
+                "threshold": raw_thresholds["M5"]["high_recall"],
+                "thresholds": raw_thresholds["M5"],
+            },
+            "M6": {
+                "label": f"M6 ({selected_m6})",
+                "threshold": raw_thresholds["M6"]["high_recall"],
+                "thresholds": raw_thresholds["M6"],
+            },
         },
+        platt_calibrators=webapp_cals or None,
     )
+
+    results_dir: Path | None = ctx.get("results_dir")
+    if results_dir is not None:
+        _sync_files([Path(tax_path), Path(cases_path)], results_dir / "tables")
+        _sync_files([Path(p) for p in case_pngs], results_dir / "figures" / "cases")
 
 
 STAGE_HANDLERS: dict[str, Callable[[dict[str, Any]], None]] = {
@@ -962,6 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", required=True, choices=[*STAGES, "all"])
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "configs" / "default.yaml")
     parser.add_argument("--tsum-root", type=Path, default=None)
+    parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "results")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dev-m3-recall", type=float, default=None)
@@ -1020,6 +1404,7 @@ def main(argv: list[str] | None = None) -> int:
         "cfg": cfg,
         "paths": paths,
         "tsum_root": tsum_root,
+        "results_dir": args.results_dir.expanduser().resolve() if args.results_dir is not None else None,
         "device": args.device,
         "dev_m3_recall": args.dev_m3_recall,
         "lock_sha256": None,

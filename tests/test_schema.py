@@ -653,3 +653,173 @@ def test_setup_script_uses_extra_index_url_and_gitignore_blocks_bundles():
     assert "--extra-index-url" in setup and "--index-url" not in setup
     gi = (root / ".gitignore").read_text(encoding="utf-8")
     assert "*_bundle.json" in gi and "*.mp4" in gi
+
+
+def test_val_eval_keys_t0_conversion_and_no_m3_roi_fallback(tmp_path):
+    rp = _load_run_pipeline_module()
+    ws = make_mock_workspace(tmp_path, n_seqs=2)
+    alarm_dir = tmp_path / "alarm_val"
+    alarm_dir.mkdir()
+    np.save(alarm_dir / "index.npy", np.array([[0, 5, 0], [0, 10, 0]], dtype=np.int32))
+    paths = {"cache_root": ws["cache_root"], "val_alarm_dir": alarm_dir}
+    keys = rp._build_val_eval_keys(paths)
+    assert keys["timestep"].tolist() == [24, 29]
+
+    with pytest.raises(FileNotFoundError):
+        rp._build_val_eval_keys({"cache_root": ws["cache_root"], "val_alarm_dir": tmp_path / "missing"})
+
+    m4_dir = tmp_path / "tsum" / "eval" / "val" / "m4"
+    m4_dir.mkdir(parents=True)
+    (m4_dir / "alarm_m3_roi_s0.csv").write_text("seq_id,track_id,timestep,alarm\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        rp._resolve_canonical_m3_csv(m4_dir, tmp_path / "empty_pbl_score")
+
+
+def test_pipeline_mock_e2e_all_stages_and_lock_enforcement(tmp_path, monkeypatch):
+    from tsum.features import e2_features as e2_mod
+    from tsum.schema import _cutin_y, _write_av2_scenario, validate_dev_selection_lock
+
+    rp = _load_run_pipeline_module()
+    pbl_root = tmp_path / "pbl_mock"
+    ws = make_mock_workspace(pbl_root, n_seqs=4)
+
+    # Ensure train-1 row 0 also has a cut-in so 2-fold StratifiedGroupKFold has positives in every fold.
+    t1_dir = ws["cache_root"] / "train-1"
+    t1_rel = np.load(t1_dir / "rel_xy.npy").copy()
+    t1_val = np.load(t1_dir / "valid.npy").copy()
+    t1_rel[0, 0, :, 0] = 15.0
+    t1_rel[0, 0, :, 1] = _cutin_y(t1_rel.shape[2], t_cross=55)
+    t1_val[0, 0, :] = True
+    np.save(t1_dir / "rel_xy.npy", t1_rel)
+    np.save(t1_dir / "valid.npy", t1_val)
+
+    # Populate av2/mf/train scenarios matching cache/train-0..3 so extract_split_labels runs for real.
+    av2_train = ws["av2_val"].parent / "train"
+    for shard_name in ("train-0", "train-1", "train-2", "train-3"):
+        sdir = ws["cache_root"] / shard_name
+        rel_xy = np.load(sdir / "rel_xy.npy")
+        valid = np.load(sdir / "valid.npy")
+        agent_meta = np.load(sdir / "agent_meta.npy")
+        ego_pose = np.load(sdir / "ego_pose.npy")
+        seq_df = pd.read_parquet(sdir / "seq_ids.parquet")
+        trk_df = pd.read_parquet(sdir / "track_ids.parquet")
+        for r_idx, sid in zip(seq_df["row"], seq_df["seq_id"]):
+            row_tracks = [
+                (int(sl), str(tid))
+                for sl, tid in zip(
+                    trk_df.loc[trk_df["row"] == r_idx, "slot"],
+                    trk_df.loc[trk_df["row"] == r_idx, "track_id"],
+                )
+            ]
+            _write_av2_scenario(av2_train, str(sid), rel_xy[r_idx], valid[r_idx], agent_meta[r_idx], ego_pose[r_idx], row_tracks)
+
+    # Create PBL-format alarm_val_dir/{index.npy, pred_e2-p25-s0.npy} for val.
+    alarm_val_dir = pbl_root / "runs" / "a1-e2-alarm-val" / "alarm" / "val"
+    alarm_val_dir.mkdir(parents=True, exist_ok=True)
+    v_rel = np.load(ws["cache_val"] / "rel_xy.npy")
+    v_val = np.load(ws["cache_val"] / "valid.npy")
+    v_meta = np.load(ws["cache_val"] / "agent_meta.npy")
+    idx_rows = []
+    for r in range(v_rel.shape[0]):
+        for s in range(v_rel.shape[1]):
+            if v_meta[r, s, 0] not in (0, 4) or v_meta[r, s, 1] == 0:
+                continue
+            for t0 in range(0, v_rel.shape[2] - OBS_STEPS + 1):
+                if v_val[r, s, t0 + OBS_STEPS - 1] and int(v_val[r, s, t0 : t0 + OBS_STEPS].sum()) >= 10:
+                    idx_rows.append((r, t0, s))
+    idx_arr = np.asarray(idx_rows, dtype=np.int32)
+    np.save(alarm_val_dir / "index.npy", idx_arr)
+    fut_arr = np.zeros((len(idx_arr), PRED_STEPS, 2), dtype=np.float32)
+    for k, (r, t0, s) in enumerate(idx_arr):
+        tc = t0 + OBS_STEPS - 1
+        steps = np.minimum(tc + 1 + np.arange(PRED_STEPS), v_rel.shape[2] - 1)
+        fut_arr[k] = v_rel[r, s, steps]
+    np.save(alarm_val_dir / "pred_e2-p25-s0.npy", fut_arr)
+
+    def _fake_extract_e2(cfg, shard_name, roi_index, out_dir, device="cuda", *, dev_m3_out_dir=None):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sdir = Path(cfg["pbl"]["cache_dir"]) / shard_name
+        rel_xy = np.load(sdir / "rel_xy.npy", mmap_mode="r")
+        seq_df = pd.read_parquet(sdir / "seq_ids.parquet")
+        trk_df = pd.read_parquet(sdir / "track_ids.parquet")
+        seq_map = dict(zip(seq_df["row"].astype(int), seq_df["seq_id"].astype(str)))
+        trk_map = {(int(r), int(s)): str(t) for r, s, t in zip(trk_df["row"], trk_df["slot"], trk_df["track_id"])}
+
+        n = len(roi_index)
+        r_a, tc_a, s_a = roi_index[:, 0], roi_index[:, 1], roi_index[:, 2]
+        y_tc = np.abs(rel_xy[r_a, s_a, tc_a, 1].astype(np.float32))
+        y_fut = np.abs(rel_xy[r_a, s_a, np.minimum(tc_a + 15, rel_xy.shape[2] - 1), 1].astype(np.float32))
+        data = {
+            "seq_id": [seq_map[int(r)] for r in r_a],
+            "track_id": [trk_map[(int(r), int(s))] for r, s in zip(r_a, s_a)],
+            "timestep": tc_a.astype(np.int64),
+        }
+        for j, col in enumerate(E2_FEATURE_COLS):
+            data[col] = (y_fut if j % 2 == 0 else (y_tc - y_fut)).astype(np.float32)
+        pq = out_dir / f"features_e2_{shard_name}.parquet"
+        pd.DataFrame(data).to_parquet(pq, index=False)
+
+        emb = np.zeros((n, 16), dtype=np.float16)
+        emb[:, 0] = (y_tc - y_fut).astype(np.float16)
+        emb[:, 1] = y_fut.astype(np.float16)
+        emb_p = out_dir / f"emb_e2_{shard_name}.npy"
+        np.save(emb_p, emb)
+
+        if dev_m3_out_dir is not None:
+            dev_dir = Path(dev_m3_out_dir)
+            dev_dir.mkdir(parents=True, exist_ok=True)
+            alarm = (y_fut < 1.75).astype(np.int8)
+            pd.DataFrame(
+                {"seq_id": data["seq_id"], "track_id": data["track_id"], "timestep": data["timestep"], "alarm": alarm}
+            ).to_csv(dev_dir / "alarm_m3_dev_s0.csv", index=False)
+        return pq, emb_p
+
+    monkeypatch.setattr(e2_mod, "extract_e2_features_and_embeddings", _fake_extract_e2)
+    monkeypatch.setattr(rp, "_check_gpu_idle", lambda: None)
+
+    tsum_root = tmp_path / "tsum_out"
+    repo_results = tmp_path / "repo_results"
+    cfg_path = tmp_path / "cfg.yaml"
+    pbl_repo = tmp_path / "pbl_repo"
+    pbl_repo.mkdir()
+    cfg_path.write_text(
+        f"pbl:\n"
+        f"  repo_dir: {pbl_repo}\n"
+        f"  data_root: {pbl_root}\n"
+        f"  sehyun_dir: {ws['sehyun_dir']}\n"
+        f"  cache_dir: {ws['cache_root']}\n"
+        f"  av2_dir: {ws['av2_val'].parent}\n"
+        f"  alarm_val_dir: {alarm_val_dir}\n"
+        f"  e2_ckpts: []\n"
+        f"tsum_data_root: {tsum_root}\n"
+        f"roi: {{x_min: 0.0, x_max: 35.0, y_abs: 8.0}}\n"
+        f"split: {{fit_prefixes: ['0', '1', '2'], dev_prefixes: ['3'], val_split: val}}\n"
+        f"eval: {{seeds: [0], n_folds: 2, neg_ratio: 2}}\n",
+        encoding="utf-8",
+    )
+
+    rc = rp.main([
+        "--stage", "all",
+        "--config", str(cfg_path),
+        "--tsum-root", str(tsum_root),
+        "--results-dir", str(repo_results),
+        "--device", "cpu",
+    ])
+    assert rc == 0
+
+    lock = json.loads((tsum_root / "eval" / "dev_selection_lock.json").read_text(encoding="utf-8"))
+    assert validate_dev_selection_lock(lock)["selected_m6"] in {"m6a", "m6b"}
+    assert "m6b_no_oof" in lock["thresholds"]
+
+    summary = pd.read_csv(tsum_root / "eval" / "val" / "val_eval_summary.csv")
+    assert {"main", "straight", "curve", "le20m", "tcross_25_43"}.issubset(set(summary["subset"]))
+    assert {"M1", "M2", "M3", "M3+ROI", "M4", "M4+ROI", "Oracle", "Oracle+y_curv"}.issubset(set(summary["model"]))
+    assert (repo_results / "tables" / "model_comparison.csv").is_file()
+    assert (repo_results / "tables" / "error_taxonomy.csv").is_file()
+    assert (repo_results / "figures" / "pr_curves.png").is_file()
+
+    bundle = json.loads((tsum_root / "webapp_bundle" / "webapp_bundle.json").read_text(encoding="utf-8"))
+    assert "thresholds" in bundle["meta"]["models_info"]["M6"]
+    assert set(bundle["meta"]["models_info"]["M6"]["thresholds"]) == {"high_recall", "balanced"}
+
