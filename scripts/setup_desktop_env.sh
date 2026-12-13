@@ -26,6 +26,6 @@ if [[ ! -d "$VENV_REAL" ]]; then
 fi
 
 "$VENV_REAL/bin/python" -m pip install --upgrade pip setuptools wheel
-"$VENV_REAL/bin/python" -m pip install --index-url "$TORCH_INDEX_URL" torch
+"$VENV_REAL/bin/python" -m pip install --extra-index-url "$TORCH_INDEX_URL" torch
 "$VENV_REAL/bin/python" -m pip install -e "$REPO_DIR"
 "$VENV_REAL/bin/python" -c "import tsum.schema, torch, lightgbm, sklearn, pandas, pyarrow; print('tsum env OK:', tsum.schema.__file__)"

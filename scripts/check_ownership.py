@@ -13,7 +13,9 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from tsum.schema import MEMBER_TO_TRACK, TRACK_OWNERSHIP
 
-_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth", ".txt"})
+_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth", ".txt", ".mp4"})
+_OWNER_MEMBER = "김태형"
+_OWNER_EXTRA_PATTERNS = ("docs/superpowers/", "docs/final-presentation-briefing.md")
 
 
 def _normalize_cli(path: str) -> str:
@@ -23,7 +25,11 @@ def _normalize_cli(path: str) -> str:
 
 def _is_forbidden(path: str) -> bool:
     p = PurePosixPath(path)
+    if ".." in p.parts:
+        return True
     if p.suffix.lower() in _FORBIDDEN_SUFFIXES:
+        return True
+    if p.name == "bundle.json" or p.name.endswith("_bundle.json"):
         return True
     if any(part in {"data", "tsum_data"} for part in p.parts):
         return True
@@ -67,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify changed files belong to member's track.")
     parser.add_argument("--member", required=True, help="Team member name")
     parser.add_argument("--paths", nargs="*", help="Explicit paths to check (defaults to git status)")
+    parser.add_argument("--owner-integration", action="store_true", help="Allow repo owner full-track consolidation")
     args = parser.parse_args(argv)
 
     track = MEMBER_TO_TRACK.get(args.member)
@@ -75,8 +82,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown member '{args.member}'. Valid members: {valid}", file=sys.stderr)
         return 1
 
+    if args.owner_integration:
+        if args.member != _OWNER_MEMBER:
+            print(f"--owner-integration is restricted to repo owner '{_OWNER_MEMBER}'.", file=sys.stderr)
+            return 1
+        patterns = tuple(p for group in TRACK_OWNERSHIP.values() for p in group) + _OWNER_EXTRA_PATTERNS
+    else:
+        patterns = TRACK_OWNERSHIP[track]
+
     paths = [_normalize_cli(p) for p in args.paths] if args.paths is not None else _git_changed_paths()
-    patterns = TRACK_OWNERSHIP[track]
     disallowed = [p for p in paths if not _is_allowed(p, patterns)]
     if disallowed:
         print(f"[{track} / {args.member}] Disallowed paths:", file=sys.stderr)

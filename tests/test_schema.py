@@ -578,3 +578,78 @@ def test_pipeline_boundary_helpers(tmp_path):
     padded = rp._pad_predictions_to_eval_frames(roi_pred, ref_keys, prob_col="prob", threshold=0.5)
     assert padded["prob"].tolist() == [0.85, 0.0]
     assert padded["alarm"].tolist() == [1, 0]
+
+
+def test_owner_integration_mode_and_path_traversal_block():
+    root = Path(__file__).resolve().parents[1]
+    guard = str(root / "scripts/check_ownership.py")
+    ok = subprocess.run(
+        [
+            sys.executable, guard, "--member", "김태형", "--owner-integration",
+            "--paths",
+            "src/tsum/labels/extract.py",
+            "src/tsum/models/m5_lgbm.py",
+            "webapp/app.js",
+            "docs/superpowers/plans/2026-12-13-tsum-pbl-integration-and-full-execution-plan.md",
+            "docs/final-presentation-briefing.md",
+        ],
+        capture_output=True, text=True,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    non_owner = subprocess.run(
+        [sys.executable, guard, "--member", "김영진", "--owner-integration", "--paths", "src/tsum/models/m5_lgbm.py"],
+        capture_output=True, text=True,
+    )
+    assert non_owner.returncode == 1
+    for bad_path in (
+        "results/figures/cases/../../evil.py",
+        "webapp/webapp_bundle.json",
+        "webapp/custom_bundle.json",
+        "results/figures/cases/demo.mp4",
+    ):
+        bad = subprocess.run(
+            [sys.executable, guard, "--member", "김태형", "--owner-integration", "--paths", bad_path],
+            capture_output=True, text=True,
+        )
+        assert bad.returncode == 1, bad_path
+
+
+def test_v2_schema_constants_mock_velocities_and_lock_validator(tmp_path):
+    from tsum.schema import (
+        CURVE_DEG, CURVE_STEPS, KAPPA_ABS_MAX, LOCK_REQUIRED_KEYS,
+        bev_obs_mask, validate_dev_selection_lock,
+    )
+
+    assert (CURVE_STEPS, CURVE_DEG, KAPPA_ABS_MAX) == (49, 5.0, 0.05)
+    assert "platt_calibrators" in LOCK_REQUIRED_KEYS
+    assert bev_obs_mask(np.array([[45.0, 14.0], [51.0, 0.0]]), np.array([True, True])).tolist() == [True, False]
+    assert roi_mask(np.array([38.0]), np.array([0.0]), np.array([True]), x_max=40.0).tolist() == [True]
+
+    ws = make_mock_workspace(tmp_path, n_seqs=2)
+    pq = pd.read_parquet(ws["av2_val"] / ws["cutin_seq_id"] / f"scenario_{ws['cutin_seq_id']}.parquet")
+    assert {"velocity_x", "velocity_y"}.issubset(pq.columns)
+    assert np.isfinite(pq[["velocity_x", "velocity_y"]].to_numpy()).all()
+
+    valid_lock = {
+        "selected_m6": "m6b",
+        "target_high_recall": 0.85,
+        "dev_m3_recall": 0.84,
+        "pr_auc_env": {"m5": 0.2, "m6a": 0.3, "m6b": 0.35},
+        "thresholds": {
+            "m5": {"op_high_recall": 0.2, "op_balanced": 0.5},
+            "m6b": {"op_high_recall": 0.25, "op_balanced": 0.6},
+        },
+        "platt_calibrators": {"m5": {"a": 1.1, "b": -2.0}, "m6b": {"a": 1.3, "b": -2.5}},
+    }
+    assert validate_dev_selection_lock(valid_lock)["selected_m6"] == "m6b"
+    bad_cal = {**valid_lock, "platt_calibrators": {"m6b": {"a": -0.5, "b": 0.0}}}
+    with pytest.raises(ValueError, match="platt"):
+        validate_dev_selection_lock(bad_cal)
+
+
+def test_setup_script_uses_extra_index_url_and_gitignore_blocks_bundles():
+    root = Path(__file__).resolve().parents[1]
+    setup = (root / "scripts/setup_desktop_env.sh").read_text(encoding="utf-8")
+    assert "--extra-index-url" in setup and "--index-url" not in setup
+    gi = (root / ".gitignore").read_text(encoding="utf-8")
+    assert "*_bundle.json" in gi and "*.mp4" in gi

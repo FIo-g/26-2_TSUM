@@ -18,10 +18,13 @@ build/
 *.pth
 *.txt
 *.csv
+*.mp4
 data/
 tsum_data/
 /labels/
 bundle.json
+webapp_bundle.json
+*_bundle.json
 
 # Tracked report tables and figures
 !results/tables/*.csv

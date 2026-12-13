@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+import math
 from pathlib import Path
 import pickle
 from typing import Any
@@ -25,6 +26,22 @@ LANE_WIDTH: float = 3.5
 T_CROSS_MAIN_MIN: int = 44
 T_CROSS_MAIN_MAX: int = 99
 T_CROSS_ALL_MIN: int = 25
+
+CURVE_STEPS: int = 49
+CURVE_DEG: float = 5.0
+KAPPA_ABS_MAX: float = 0.05
+BEV_X_MIN: float = 0.0
+BEV_X_MAX: float = 50.0
+BEV_Y_ABS: float = 15.0
+
+LOCK_REQUIRED_KEYS: tuple[str, ...] = (
+    "selected_m6",
+    "target_high_recall",
+    "dev_m3_recall",
+    "pr_auc_env",
+    "thresholds",
+    "platt_calibrators",
+)
 
 MEMBER_TO_TRACK: dict[str, str] = {
     "권세현": "Track 1",
@@ -133,7 +150,15 @@ _TYPE_NAMES: list[str] = [
 ]
 
 
-def roi_mask(x_tc: Any, y_tc: Any, valid_tc: Any) -> np.ndarray:
+def roi_mask(
+    x_tc: Any,
+    y_tc: Any,
+    valid_tc: Any,
+    *,
+    x_min: float = ROI_X_MIN,
+    x_max: float = ROI_X_MAX,
+    y_abs: float = ROI_Y_ABS,
+) -> np.ndarray:
     """Return boolean mask for valid actors inside the Stage-1 ROI gate."""
     x = np.asarray(x_tc, dtype=np.float64)
     y = np.asarray(y_tc, dtype=np.float64)
@@ -142,10 +167,63 @@ def roi_mask(x_tc: Any, y_tc: Any, valid_tc: Any) -> np.ndarray:
         valid
         & np.isfinite(x)
         & np.isfinite(y)
-        & (x >= ROI_X_MIN)
-        & (x <= ROI_X_MAX)
-        & (np.abs(y) <= ROI_Y_ABS)
+        & (x >= float(x_min))
+        & (x <= float(x_max))
+        & (np.abs(y) <= float(y_abs))
     )
+
+
+def bev_obs_mask(xy: Any, valid: Any) -> np.ndarray:
+    """Return boolean mask matching PBL `bevtraj.index.obs_mask` (0 <= x <= 50, |y| <= 15)."""
+    arr = np.asarray(xy, dtype=np.float64)
+    return roi_mask(
+        arr[..., 0], arr[..., 1], valid,
+        x_min=BEV_X_MIN, x_max=BEV_X_MAX, y_abs=BEV_Y_ABS,
+    )
+
+
+def validate_dev_selection_lock(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate frozen `dev_selection_lock.json` contract before `val_freeze`."""
+    if not isinstance(data, dict):
+        raise ValueError("dev_selection_lock must be a JSON object")
+    missing = [k for k in LOCK_REQUIRED_KEYS if k not in data]
+    if missing:
+        raise ValueError(f"dev_selection_lock missing required keys: {missing}")
+    selected = data["selected_m6"]
+    if selected not in {"m6a", "m6b"}:
+        raise ValueError(f"Invalid selected_m6: {selected!r}")
+    for key, lo, hi in (("target_high_recall", 0.80, 1.0), ("dev_m3_recall", 0.0, 1.0)):
+        val = data[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"Invalid {key}: {val!r}")
+        if not (lo <= float(val) <= hi):
+            raise ValueError(f"{key} out of [{lo}, {hi}]: {val!r}")
+    thresholds = data["thresholds"]
+    if not isinstance(thresholds, dict) or selected not in thresholds:
+        raise ValueError(f"thresholds missing selected_m6 '{selected}'")
+    for m_key, ops in thresholds.items():
+        if not isinstance(ops, dict):
+            raise ValueError(f"Invalid thresholds entry for '{m_key}'")
+        for op_key in ("op_high_recall", "op_balanced"):
+            if op_key not in ops:
+                raise ValueError(f"thresholds['{m_key}'] missing '{op_key}'")
+            tval = ops[op_key]
+            if isinstance(tval, bool) or not isinstance(tval, (int, float)) or not math.isfinite(float(tval)):
+                raise ValueError(f"Invalid threshold for '{m_key}.{op_key}': {tval!r}")
+    calibrators = data["platt_calibrators"]
+    if not isinstance(calibrators, dict):
+        raise ValueError("platt_calibrators must be a mapping")
+    for m_key, cal in calibrators.items():
+        if not isinstance(cal, dict) or "a" not in cal or "b" not in cal:
+            raise ValueError(f"Invalid platt_calibrators entry for '{m_key}'")
+        a, b = cal["a"], cal["b"]
+        if (
+            isinstance(a, bool) or isinstance(b, bool)
+            or not isinstance(a, (int, float)) or not isinstance(b, (int, float))
+            or not (math.isfinite(float(a)) and math.isfinite(float(b)) and float(a) > 0.0)
+        ):
+            raise ValueError(f"Invalid platt calibrator (requires finite a > 0, b) for '{m_key}': {cal!r}")
+    return data
 
 
 def validate_dataframe(df: pd.DataFrame, required_cols: Sequence[str], name: str) -> None:
@@ -277,6 +355,8 @@ def _write_av2_scenario(
     scen_dir.mkdir(parents=True, exist_ok=True)
     n_steps = ego_pose_row.shape[0]
     timesteps = np.arange(n_steps, dtype=np.int64)
+    av_vx = np.gradient(ego_pose_row[:, 0]) * HZ if n_steps > 1 else np.zeros(n_steps, dtype=np.float64)
+    av_vy = np.gradient(ego_pose_row[:, 1]) * HZ if n_steps > 1 else np.zeros(n_steps, dtype=np.float64)
     frames = [
         pd.DataFrame({
             "scenario_id": seq_id,
@@ -286,6 +366,8 @@ def _write_av2_scenario(
             "timestep": timesteps,
             "position_x": ego_pose_row[:, 0],
             "position_y": ego_pose_row[:, 1],
+            "velocity_x": av_vx,
+            "velocity_y": av_vy,
             "heading": ego_pose_row[:, 2],
         })
     ]
@@ -301,6 +383,8 @@ def _write_av2_scenario(
         py = ego_pose_row[mask, 1] + sin_h[mask] * rx + cos_h[mask] * ry
         dx = np.gradient(px) if len(px) > 1 else np.ones_like(px)
         dy = np.gradient(py) if len(py) > 1 else np.zeros_like(py)
+        vx = (np.gradient(px) * HZ) if len(px) > 1 else np.zeros_like(px)
+        vy = (np.gradient(py) * HZ) if len(py) > 1 else np.zeros_like(py)
         frames.append(
             pd.DataFrame({
                 "scenario_id": seq_id,
@@ -310,6 +394,8 @@ def _write_av2_scenario(
                 "timestep": timesteps[mask],
                 "position_x": px,
                 "position_y": py,
+                "velocity_x": vx,
+                "velocity_y": vy,
                 "heading": np.arctan2(dy, dx),
             })
         )

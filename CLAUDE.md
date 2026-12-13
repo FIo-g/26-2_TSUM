@@ -26,6 +26,10 @@
 - `configs/default.yaml`, `pyproject.toml`, `.gitignore`
 - 동결된 패키지 마커: `src/tsum/__init__.py`, `src/tsum/labels/__init__.py`, `src/tsum/features/__init__.py`, `src/tsum/models/__init__.py`, `src/tsum/eval/__init__.py`
 
+### 오너 일괄 통합 예외 (Owner Full-Integration Mode)
+
+`2026-12-16` 실험 동결 전 최종 통합 마무리 기간에 한해 저장소 소유자 **김태형 (Track 3)** 은 `python scripts/check_ownership.py --member 김태형 --owner-integration` 모드로 Track 1~5 전 경로와 `docs/superpowers/`, `docs/final-presentation-briefing.md`를 일괄 수정·구현할 수 있다. 이 모드에서도 대용량 바이너리·데이터·임의 CSV·`*_bundle.json` 차단 규칙과 아래 Track 1~5 배타 소유 표 기록은 예외 없이 유지한다.
+
 ---
 
 ## 3. Track 1~5 배타적 파일 소유권 표
