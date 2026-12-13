@@ -176,6 +176,7 @@ def test_fast_pr_sweep_matches_sehyun_metrics_exactly(tmp_path):
 def test_monotone_pr_auc_and_threshold_grid():
     grid = build_threshold_grid(np.linspace(0.0, 1.0, 200))
     assert np.all(np.diff(grid) < 0)
+    assert int((grid > 0.5).sum()) >= 20 and float(grid[0]) > 0.995
     # Drops NaN (n_ep==0), takes monotone upper envelope, prepends (0, p_env[0])
     auc = monotone_pr_auc(np.array([0.0, 0.5, 1.0]), np.array([np.nan, 0.4, 0.8]))
     assert auc == pytest.approx(0.8)

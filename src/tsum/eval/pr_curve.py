@@ -15,19 +15,23 @@ RECALL_FP_BUDGETS: tuple[int, ...] = (1000, 1500, 2960)
 
 
 def build_threshold_grid(probs: np.ndarray, n_active: int = 80, n_anchors: int = 20) -> np.ndarray:
-    """Build descending unique thresholds from `probs > 0.005` quantiles plus `[1e-3, 0.99]` anchors."""
+    """Build descending unique thresholds with dense upper-tail coverage for class-imbalanced scores."""
     p = np.asarray(probs, dtype=np.float64)
     p = p[np.isfinite(p)]
     parts: list[np.ndarray] = []
     active = p[p > 0.005]
     if active.size > 0 and n_active > 0:
         parts.append(np.quantile(active, np.linspace(0.0, 1.0, int(n_active))))
+    upper = p[p > 0.5]
+    if upper.size > 0 and n_active > 0:
+        parts.append(np.quantile(upper, np.linspace(0.0, 1.0, max(10, int(n_active) // 2))))
     if n_anchors > 0:
         if n_anchors >= 4:
             n_lo = n_anchors // 2
             anchors = np.concatenate([
                 np.geomspace(1e-3, 0.1, n_lo, endpoint=False),
                 np.linspace(0.1, 0.99, n_anchors - n_lo),
+                1.0 - np.geomspace(1e-4, 0.5, max(10, int(n_anchors))),
             ])
         else:
             anchors = np.linspace(1e-3, 0.99, int(n_anchors))
