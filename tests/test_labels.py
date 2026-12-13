@@ -227,11 +227,20 @@ def test_event_level_roi_gate_allows_early_overtaking_frames_but_fails_on_uncove
     with pytest.raises(ValueError, match="disjoint"):
         build_train_fit_dev_splits(ws["cache_root"], ws["labels_train_dir"], tmp_path / "bad_splits")
 
-    # Move cutin_veh outside ROI at all frames in val -> enforce=True must raise ValueError
+    # Move cutin_veh outside ROI at all frames in val (still inside BEV x<=50) -> enforce=True must raise ValueError
     rel[0, 0, :, 0] = 45.0
     np.save(ws["cache_val"] / "rel_xy.npy", rel)
     with pytest.raises(ValueError, match="Positive cut_in event outside ROI gate"):
         check_roi_coverage(ws["cache_val"], ws["val_labels_csv"], tmp_path / "cov.json", enforce=True)
+
+    # Fast overtaking from behind (<10 frames in BEV x>=0) is BEV-ineligible, not dropped by ROI gate
+    rel[0, 0, :, 0] = -5.0
+    rel[0, 0, 53:56, 0] = 1.0
+    np.save(ws["cache_val"] / "rel_xy.npy", rel)
+    inelig_cov = check_roi_coverage(
+        ws["cache_val"], ws["val_labels_csv"], tmp_path / "inelig_cov.json", enforce=True,
+    )
+    assert inelig_cov["n_bev_ineligible_events"] == 1 and inelig_cov["uncovered_events"] == []
 
 
 def test_error_taxonomy_counts_blocked_fp_fn_and_uses_49_step_curve(tmp_path):

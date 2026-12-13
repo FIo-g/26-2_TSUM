@@ -93,11 +93,13 @@ def check_roi_coverage(
     excluded = _load_excluded_keys(exclude_csvs)
 
     n_events = 0
+    n_bev_eligible_events = 0
     n_covered_events = 0
     n_fragment_skipped = 0
     total_window_frames = 0
     total_bev_valid_frames = 0
     covered_roi_frames = 0
+    bev_ineligible_events: list[dict[str, object]] = []
     uncovered_events: list[dict[str, object]] = []
 
     cutins = lbl_df[lbl_df["event_type"].astype(str).str.strip() == "cut_in"].copy()
@@ -118,15 +120,16 @@ def check_roi_coverage(
         t_cross = int(row_rec.t_cross_idx)
         n_events += 1
         if slot is None:
-            uncovered_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross})
+            bev_ineligible_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross, "reason": "not_in_cache"})
             continue
 
         lo = max(OBS_STEPS - 1, t_cross - LABEL_FRAMES)
         hi = min(n_steps - 1, t_cross)
         if hi < lo:
-            uncovered_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross})
+            bev_ineligible_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross, "reason": "no_window_steps"})
             continue
 
+        event_bev_hits = 0
         event_roi_hits = 0
         for tc in range(lo, hi + 1):
             total_window_frames += 1
@@ -136,6 +139,7 @@ def check_roi_coverage(
             if not bool(bev_ok[-1]) or int(bev_ok.sum()) < _MIN_OBS_COUNT:
                 continue
             total_bev_valid_frames += 1
+            event_bev_hits += 1
             in_roi = bool(
                 roi_mask(
                     rel_xy[s_row, slot, tc, 0],
@@ -150,6 +154,11 @@ def check_roi_coverage(
                 covered_roi_frames += 1
                 event_roi_hits += 1
 
+        if event_bev_hits == 0:
+            bev_ineligible_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross, "reason": "lt_10_bev_obs"})
+            continue
+
+        n_bev_eligible_events += 1
         if event_roi_hits >= 1:
             n_covered_events += 1
         else:
@@ -159,14 +168,18 @@ def check_roi_coverage(
         "shard": str(shard_dir),
         "roi_cfg": {"x_min": x_min, "x_max": x_max, "y_abs": y_abs},
         "n_events": n_events,
+        "n_bev_eligible_events": n_bev_eligible_events,
         "n_covered_events": n_covered_events,
+        "n_bev_ineligible_events": len(bev_ineligible_events),
         "n_fragment_skipped": n_fragment_skipped,
-        "event_coverage": float(n_covered_events / n_events) if n_events > 0 else 1.0,
+        "event_coverage": float(n_covered_events / n_bev_eligible_events) if n_bev_eligible_events > 0 else 1.0,
+        "raw_event_coverage": float(n_covered_events / n_events) if n_events > 0 else 1.0,
         "total_window_frames": total_window_frames,
         "total_bev_valid_frames": total_bev_valid_frames,
         "covered_roi_frames": covered_roi_frames,
         "frame_coverage": float(covered_roi_frames / total_window_frames) if total_window_frames > 0 else 1.0,
         "bev_frame_coverage": float(covered_roi_frames / total_bev_valid_frames) if total_bev_valid_frames > 0 else 1.0,
+        "bev_ineligible_events": bev_ineligible_events,
         "uncovered_events": uncovered_events,
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -233,7 +246,7 @@ def build_train_fit_dev_splits(
     exclude_csvs = [frag_csv] if frag_csv is not None else []
 
     per_shard: dict[str, dict[str, object]] = {}
-    tot_ev = tot_cov = tot_win = tot_bev = tot_roi = 0
+    tot_ev = tot_elig = tot_inelig = tot_cov = tot_win = tot_bev = tot_roi = 0
     for name in (*fit_shards, dev_shard):
         rep = check_roi_coverage(
             cache_root / name,
@@ -245,6 +258,8 @@ def build_train_fit_dev_splits(
         )
         per_shard[name] = rep
         tot_ev += int(rep["n_events"])  # type: ignore[arg-type]
+        tot_elig += int(rep["n_bev_eligible_events"])  # type: ignore[arg-type]
+        tot_inelig += int(rep["n_bev_ineligible_events"])  # type: ignore[arg-type]
         tot_cov += int(rep["n_covered_events"])  # type: ignore[arg-type]
         tot_win += int(rep["total_window_frames"])  # type: ignore[arg-type]
         tot_bev += int(rep["total_bev_valid_frames"])  # type: ignore[arg-type]
@@ -253,8 +268,11 @@ def build_train_fit_dev_splits(
     report_path = out_dir / "roi_coverage_report.json"
     summary = {
         "n_events": tot_ev,
+        "n_bev_eligible_events": tot_elig,
+        "n_bev_ineligible_events": tot_inelig,
         "n_covered_events": tot_cov,
-        "event_coverage": float(tot_cov / tot_ev) if tot_ev > 0 else 1.0,
+        "event_coverage": float(tot_cov / tot_elig) if tot_elig > 0 else 1.0,
+        "raw_event_coverage": float(tot_cov / tot_ev) if tot_ev > 0 else 1.0,
         "total_window_frames": tot_win,
         "total_bev_valid_frames": tot_bev,
         "covered_roi_frames": tot_roi,

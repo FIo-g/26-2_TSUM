@@ -516,7 +516,13 @@ def _run_labels(ctx: dict[str, Any]) -> None:
     roi_cfg = cfg.get("roi")
 
     labels_dir = tsum_root / "labels"
-    val_out = extract_split_labels(av2_root / "val", labels_dir / "val", sehyun_dir)
+    skip_extract = bool(ctx.get("skip_extract_if_exists", False))
+    val_lbl_path = labels_dir / "val" / "labels_v0.3.1.csv"
+    val_hn_path = labels_dir / "val" / "hard_negatives.csv"
+    if skip_extract and val_lbl_path.is_file() and val_hn_path.is_file():
+        val_out = {"labels": val_lbl_path, "hard_negatives": val_hn_path}
+    else:
+        val_out = extract_split_labels(av2_root / "val", labels_dir / "val", sehyun_dir)
     parity = verify_val_parity(
         val_out["labels"],
         sehyun_dir / "labels_v0.3.1.csv",
@@ -543,7 +549,10 @@ def _run_labels(ctx: dict[str, Any]) -> None:
             enforce=False,
         )
 
-    extract_split_labels(av2_root / "train", labels_dir / "train", sehyun_dir)
+    train_lbl_path = labels_dir / "train" / "labels_v0.3.1.csv"
+    train_hn_path = labels_dir / "train" / "hard_negatives.csv"
+    if not (skip_extract and train_lbl_path.is_file() and train_hn_path.is_file()):
+        extract_split_labels(av2_root / "train", labels_dir / "train", sehyun_dir)
     splits_dir = labels_dir / "splits"
     split_out = build_train_fit_dev_splits(cache_root, labels_dir / "train", splits_dir, roi_cfg=roi_cfg)
     dev_early_src = Path(split_out["dev_exclude_early"])
@@ -1349,6 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tsum-root", type=Path, default=None)
     parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "results")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-extract-if-exists", action="store_true")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dev-m3-recall", type=float, default=None)
     args = parser.parse_args(argv)
@@ -1407,6 +1417,7 @@ def main(argv: list[str] | None = None) -> int:
         "paths": paths,
         "tsum_root": tsum_root,
         "results_dir": args.results_dir.expanduser().resolve() if args.results_dir is not None else None,
+        "skip_extract_if_exists": bool(args.skip_extract_if_exists),
         "device": args.device,
         "dev_m3_recall": args.dev_m3_recall,
         "lock_sha256": None,
