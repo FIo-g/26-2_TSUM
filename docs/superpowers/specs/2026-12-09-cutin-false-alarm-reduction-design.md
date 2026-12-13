@@ -1,5 +1,7 @@
 # Argoverse 2 기반 오경보 저감 끼어들기 판단 연구 및 초보 운전자 훈련 웹앱 기획·설계서
 
+> **개정 안내 (2026-12-13)**: 본 12/09 초기 설계서는 [2026-12-13-tsum-pbl-integration-and-full-execution-design.md](2026-12-13-tsum-pbl-integration-and-full-execution-design.md)로 개정·보완되었다(오너 일괄 통합 예외, Zero-PR `main` 직결 규약, 곡률 보정 `|kappa| ≤ 0.05` 전 구간 원호 공식, `CURVE_STEPS=49`, `PR-AUC_env` 고속 스윕 및 단조 Platt 보정, 웹앱 2단 운용점 UX 등).
+
 - 작성일: 2026-12-09
 - 팀명: 도로지킴이 (고려대학교 세종캠퍼스 2026-2학기 T-SUM 프로그램)
 - 구성원: 멘토 김태형, 멘티 오준수·권세현·김영진·이제원, 지도교수 장민수
@@ -26,7 +28,7 @@
 - `[사용자 결정]` 회의에서 논의된 **초보 운전자 끼어들기 예측 훈련 웹앱**은 연구의 중심이 아니라, 제안 모델이 기존 모델 대비 오경보를 얼마나 잘 거르는지 직관적으로 체험·시연하는 **보조 데모 역할**로 범위를 한정한다.
 
 ### 1-2. 기존 PBL 연구의 출발점과 명확한 한계 (T-SUM 차별화 근거)
-기존 `26-2_PBL` 프로젝트(12/5 인수인계 완료)는 Argoverse 2(AV2) Motion Forecasting(MF) 검증 데이터 `24,988`장면(경고 대상 창 `8,381,020`개 중 조각 트랙 제외 `5,236,156`개 창, 주 평가 끼어들기 `176`건, 어려운 음성 `4,484`건)을 대상으로 **방식 (가): 궤적 예측 모델(E2) + 지도 없는 고정 규칙(`rules.py`, 자차 중심 기준 `|y| ≤ 1.75 m`)**까지만 구현했다. 반면 **방식 (나): 끼어들기 라벨을 직접 학습하는 이진 분류기**는 일정상 12/3 이후 후속 과제로 미뤄졌다(`26-2_PBL/docs/plans/2026-11-30-decisions.md` D-1).
+기존 `26-2_PBL` 프로젝트(12/5 인수인계 완료)는 Argoverse 2(AV2) Motion Forecasting(MF) 검증 데이터 `24,988`장면(경고 대상 창 `8,381,020`개 중 조각 트랙 제외 `5,236,156`개 창, 주 평가 끼어들기 `176`건, 어려운 음성 `4,484`대)을 대상으로 **방식 (가): 궤적 예측 모델(E2) + 지도 없는 고정 규칙(`rules.py`, 자차 중심 기준 `|y| ≤ 1.75 m`)**까지만 구현했다. 반면 **방식 (나): 끼어들기 라벨을 직접 학습하는 이진 분류기**는 일정상 12/3 이후 후속 과제로 미뤄졌다(`26-2_PBL/docs/plans/2026-11-30-decisions.md` D-1).
 
 PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 176건)에서 확인된 실측 수치는 다음과 같다 `[PBL 확인 수치]`.
 
@@ -63,7 +65,7 @@ PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 17
 | 6주차 계획의 영상 FPS·해상도별 탐지 실험 | 회의에서 궤적 기반 오경보 저감 연구로 주제를 확정하며 제외함 `[회의 합의]` |
 | 외부 공개 SOTA 궤적 모델(HiVT, SIMPL, QCNet, MTR 등) 이식 및 ADE/FDE 경쟁 | 기말 포함 남은 일정과 Python 3.14·환경 제약상 비현실적이며, 회의에서도 궤적 예측 1등이 아니라 끼어들기 판단 비교가 목적임을 합의함 `[회의 합의]` |
 | 실제 블랙박스 영상 검출·추적(YOLO, BoT-SORT) 연동 및 정량 평가 | 블랙박스 정답 궤적이 없으며, 본 연구 범위는 AV2 정답 관측 위치 기반 판정 비교로 명시함 `[PBL 확인 수치]` |
-| 급감속(`3.4 m/s²`) 정량 모델링 및 웹앱 반영 | AV2 검증 세트 전체에서 조건을 만족하는 급감속 사례가 5건뿐(2건은 초기 2초 내 발생)이라 정량 모델링 불가; 향후 확장 과제로만 기술 `[PBL 확인 수치]` |
+| 급감속(`> 3.4 m/s²`) 정량 모델링 및 웹앱 반영 | AV2 검증 세트 전체에서 조건을 만족하는 급감속 사례가 5건뿐(2건은 초기 2초 내 발생)이라 정량 모델링 불가; 향후 확장 과제로만 기술 `[PBL 확인 수치]` |
 | 웹앱의 클라우드 배포, 회원·DB 구축, 상용 게임 그래픽/사운드 | 보조 데모 역할에 맞춰 로컬 시연 안정성과 직관성만 확보 `[사용자 결정]` |
 | 기존 `26-2_PBL` 저장소 및 `~/pbl_data`, `~/venvs/bevtraj` 수정 | PBL 자산 무결성 보존을 위해 읽기 전용으로만 참조 `[설계자 판단, 검토 필요]` |
 
@@ -82,7 +84,7 @@ PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 17
 - **확정 일정**: **`2026-12-22` 본선 발표 `[사용자 결정]`** (활동 가이드의 12/9 표기가 12월 말로 연기된 일정에 맞춰 확정됨. 별도 결과보고서 사전 제출일이 있을 경우 운영상 확인하되, 실험은 `12/16`에 동결해 발표 전 보고서·슬라이드 여유를 확보한다.)
 - **5인 병렬 개발 마일스톤 (`12/9 ~ 12/22`)** `[설계자 판단, 검토 필요]`:
   - `12/9 ~ 12/10 오전 (Day 0)`: 공통 데이터 스키마(`src/tsum/schema.py`), `configs/default.yaml`, 소형 Mock 픽스처, `~/venvs/tsum` 동결 (5인 동시 착수 기반 마련)
-  - `12/10 ~ 12/13 (병렬 개발)`: Track 1~5 독립 브랜치(`feat/track1-...` ~ `feat/track5-...`)에서 비중첩 병렬 구현 및 로컬/Mock/`val-list200` 단위 테스트 통과
+  - `12/10 ~ 12/13 (병렬 개발)`: Track 1~5 배타적 소유 경로 기준 무지연 `main` 직결 협업(Zero-PR Policy)으로 비중첩 병렬 구현 및 로컬/Mock/`val-list200` 단위 테스트 통과
   - `12/14 ~ 12/16 (통합 실행 및 동결)`: 데스크톱 전체 `train-0~3` 지도 라벨·특징 추출 → `M5`/`M6-A`(3-fold OOF)/`M6-B` 학습 → `train-dev` 최종 선정·임계값 잠금 → **`mf_val` 최종 1회 평가 동결 (`12/16`)**
   - `12/17 ~ 12/19 (분석·웹앱·자료)`: 최종 비교표·PR 곡선·오류 분석 BEV 그림 생성, 최종 `M1/M3/M5/M6` 반영 40개 시나리오 웹앱 번들 재생성, 보고서·발표 슬라이드 작성
   - `12/20 ~ 12/21`: 발표 리허설(김영진 불참 시 백업 분담 포함) → **`12/22` 본선 발표**
@@ -99,7 +101,7 @@ PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 17
 | **Track 5 (웹앱·사례 시각화)** | 이제원 | `src/tsum/webapp_export.py`, `src/tsum/eval/case_plots.py`, `webapp/`, `tests/test_webapp_export.py`, `results/figures/cases/` | 40개 시나리오 `webapp_bundle.json` 추출기(초기 `M1/M3`+Mock 독립 개발 후 `12/17` 최종 `M5/M6` 재추출), 오프라인 HTML5 Canvas 훈련 웹앱, 대표 성공(곡선·티터치 차단)·실패(FN/잔여 FP) BEV 궤적+확률 변화 그림 |
 
 - **병렬 충돌 방지 4원칙**:
-  1. **파일 소유권 준수**: 각 트랙은 표에 명시된 자기 소유 경로만 수정한다. 트랙 간 스키마·열 이름 변경이 필요하면 `src/tsum/schema.py` PR로만 합의하고, 다른 트랙 파일을 직접 수정하지 않는다.
+  1. **파일 소유권 준수**: 각 트랙은 표에 명시된 자기 소유 경로만 수정한다. 트랙 간 스키마·열 이름 변경이 필요하면 Track 3(김태형)와 합의해 `src/tsum/schema.py` 하위 호환 확장으로만 반영하고, 다른 트랙 파일을 직접 수정하지 않는다.
   2. **`__init__.py` Day 0 동결**: 패키지 초기화 파일(`src/tsum/{__init__,features/__init__,models/__init__,eval/__init__}.py`)은 Day 0에 Track 3가 동결해 두 트랙이 같은 파일을 건드리는 일을 원천 차단한다.
   3. **Mock 선행 독립 개발**: Day 0에 확정된 `schema.py`와 소형 Mock 픽스처를 기준으로 개인 PC에서 5개 트랙이 동시에 구현 및 `pytest` 통과를 끝낸다(Track 4는 Mock/합성 확률표로 평가 파이프라인을 선구축, Track 5는 PBL `M1/M3` 결과로 웹앱 UI를 선완성).
   4. **GPU 순차 큐 일원화**: RTX 5060 데스크톱 전체 데이터(`train-0~3`, `mf_val`) 추론·학습 실행(Track 2의 대용량 E2 특징 추출 및 `M6-A` MLP 포함)은 Track 3(김태형)이 순차 큐로 일괄 실행해 동시 GPU 점유 충돌을 차단한다.
@@ -116,7 +118,7 @@ PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 17
   - 코드: `~/26-2_PBL` (로컬 `/Users/taehyeong/Documents/GitHub/26-2_PBL`)
   - 원본 데이터: `~/pbl_data/av2/mf/train` (49,733개 시나리오 parquet + `log_map_archive_*.json`), `~/pbl_data/av2/mf/val` (24,988개 시나리오 parquet + map json)
   - 전처리 BEV 캐시: `~/pbl_data/cache/mf-a45ff522/{train-0, train-1, train-2, train-3, val}` (`S`, `A=128`, `T=110`, `rel_xy.npy`, `valid.npy`, `agent_meta.npy`, `ego_pose.npy`, `seq_ids.parquet`, `track_ids.parquet`)
-  - 사전학습 E2 체크포인트: `~/pbl_data/runs/e2-p25-s{0,1,2}/checkpoints/best.ckpt` (`TrajModel`: `d_model=192`, `temporal_layers=2`, `social_layers=2`, `nhead=8`, `ff=768`, 파라미터 약 188만 개)
+  - 사전학습 E2 체크포인트: `~/pbl_data/runs/e2-p25-s{0,1,2}/checkpoints/best.ckpt` (`TrajModel`: `d_model=192`, `temporal_layers=2`, `social_layers=2`, `nhead=8`, `ff=768`, 파라미터 1,833,084개(약 183만 개))
   - 검증 예측 캐시: `~/pbl_data/runs/a1-e2-alarm-val/alarm/val/` (`index.npy` 8,381,020창, `pred_e2-p25-s0.npy`, `pred_e2-p25-s1.npy`, `pred_e2-p25-s2.npy`, `pred_cv.npy`)
   - 세현님 라벨/규칙/채점: `~/pbl_data/runs/a1-e2-alarm-val/score/sehyun_1130/` (`av2_lanes.py`, `rules.py`, `metrics.py`, `baseline.py`, `common.py`, `labels_v0.3.1.csv`, `어려운음성목록.csv`, `채점제외목록/`)
 - **T-SUM 전용 격리 환경** `[설계자 판단, 검토 필요]`:
@@ -164,7 +166,7 @@ PBL 최종 평가표(`26-2_PBL/results/tables/alarm_score_v2.csv`, 주 결과 17
 #### 2) 학습 데이터(`train-0~3`) 지도 라벨 추출 및 교차 검증
 - `sehyun_1130` 폴더에는 `av2_lanes.py`와 `rules.py`만 포함되어 있고 추출 스크립트(`extract_labels.py`) 본체는 포함되지 않았다 `[PBL 확인 수치]`. 따라서 빌더는 `av2_lanes.LaneMap`, `ego_segments`, `corridor`, `project`와 `rules.label_track`을 연결하는 추출 스크립트를 `26-2_TSUM`에 구현한다.
 - **필수 입력 계산**: AV2 MF parquet(`position_x`, `position_y`, `heading`, `track_id`, `object_type`, `object_category`, `timestep`)와 `log_map_archive_<seq_id>.json`을 읽어 자차 궤적을 따라 `corridor`를 생성한다. 대상 차량 속도(`speed`)와 진행 방향(`angle`)은 city 좌표 위치의 중앙/전진 차분 및 `heading`과 중심선 접선각(`tang`)의 각도 차이로 계산한다. 자차 차선 변경(`ego_lane_change`)은 `av2_lanes.py` 문서화된 방법대로 프레임 `t`의 중심선에 자차 `t±2초` 위치를 투영해 `|d| > w/2` 여부로 판정한다.
-- **추출기 무결성 검증 (Gate)**: 추출 코드를 `train-0~3`에 돌리기 전에 **먼저 `mf_val`에서 실행해 기존 `sehyun_1130/labels_v0.3.1.csv`(cut_in 270건, ambiguous 5건) 및 `어려운음성목록.csv`(4,484건)와의 일치율을 검증**한다. 미세 구현 차이로 불일치가 있으면 원인을 진단해 최대한 100%에 가깝게 맞춘 뒤 `train-0~3`에 일괄 추출한다 `[설계자 판단, 검토 필요]`.
+- **추출기 무결성 검증 (Gate)**: 추출 코드를 `train-0~3`에 돌리기 전에 **먼저 `mf_val`에서 실행해 기존 `sehyun_1130/labels_v0.3.1.csv`(cut_in 270건, ambiguous 5건) 및 `어려운음성목록.csv`(4,484대)와의 일치율을 검증**한다. 미세 구현 차이로 불일치가 있으면 원인을 진단해 최대한 100%에 가깝게 맞춘 뒤 `train-0~3`에 일괄 추출한다 `[설계자 판단, 검토 필요]`.
 
 #### 3) 시나리오 단위 분할 및 누수 방지 원칙 `[설계자 판단, 검토 필요]`
 - **`train-fit` (`train-0, train-1, train-2`, 약 37,300장면)**: 이진 분류기(`M5`, `M6`) 학습 전용.

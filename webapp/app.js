@@ -75,15 +75,26 @@ function judge(sc, frame) {
   return frame == null ? { kind: 'pass', points: POINTS.pass } : { kind: 'false', points: POINTS.false };
 }
 
+function modelThresholds(pred, info) {
+  if (!pred?.prob) return null;
+  const t = info?.thresholds;
+  const hr = Number.isFinite(t?.high_recall) ? t.high_recall : (Number.isFinite(info?.threshold) ? info.threshold : null);
+  const bal = Number.isFinite(t?.balanced) ? t.balanced : null;
+  return hr === null && bal === null ? null : { high_recall: hr, balanced: bal };
+}
+
 function modelThreshold(pred, info) {
-  return pred?.prob && !pred.alarm && Number.isFinite(info?.threshold)
-    ? info.threshold : null;
+  return modelThresholds(pred, info)?.high_recall ?? null;
+}
+
+function seriesFromThreshold(prob, threshold) {
+  if (!prob || threshold === null) return null;
+  return prob.map((p) => (p == null ? null : Number(p >= threshold)));
 }
 
 function modelAlarmSeries(pred, info) {
-  const threshold = modelThreshold(pred, info);
-  if (threshold === null) return pred?.alarm ?? null;
-  return pred.prob.map((p) => p == null ? null : Number(p >= threshold));
+  if (pred?.alarm?.some((p) => p != null)) return pred.alarm;
+  return seriesFromThreshold(pred?.prob, modelThreshold(pred, info));
 }
 
 function judgeModel(round, pred, info) {
@@ -106,11 +117,16 @@ function judgeModel(round, pred, info) {
       episodeStart = null;
     }
   }
-  if (!evaluated) return { kind: 'missing' };
-  if (!series) return { kind: 'curve_only' };
-  if (!win) return { kind: falseEpisodes ? 'false' : 'pass', falseEpisodes };
-  if (firstHit === null) return { kind: 'miss', falseEpisodes };
-  return { kind: 'hit', lead: (win[1] - firstHit) / 10, falseEpisodes };
+  const thresholds = modelThresholds(pred, info);
+  const balSeries = thresholds?.balanced != null ? seriesFromThreshold(pred?.prob, thresholds.balanced) : null;
+  const slice = (s) => (s ? s.slice(round.startFrame, end + 1) : []);
+  const warned = series ? slice(series).some((v) => v === 1) : false;
+  const confirmed = balSeries && slice(balSeries).some((v) => v != null) ? slice(balSeries).some((v) => v === 1) : null;
+  if (!evaluated) return { kind: 'missing', warned: false, confirmed: null };
+  if (!series) return { kind: 'curve_only', warned: false, confirmed };
+  if (!win) return { kind: falseEpisodes ? 'false' : 'pass', falseEpisodes, warned, confirmed };
+  if (firstHit === null) return { kind: 'miss', falseEpisodes, warned, confirmed };
+  return { kind: 'hit', lead: (win[1] - firstHit) / 10, falseEpisodes, warned, confirmed };
 }
 
 // ---------- DOM ----------
@@ -119,7 +135,7 @@ const el = {
   bev: $('bev'), timeline: $('timeline'), flash: $('flash'), dropzone: $('dropzone'), dropMessage: $('drop-message'), file: $('bundle-file'),
   setup: $('setup'), seed: $('seed'), seedRandom: $('seed-random'), mode: $('mode'), rounds: $('rounds'),
   start: $('start'), poolInfo: $('pool-info'), react: $('react'), result: $('result'),
-  resultTitle: $('result-title'), resultDetail: $('result-detail'), legend: $('timeline-legend'), next: $('next'),
+  resultTitle: $('result-title'), resultDetail: $('result-detail'), resultStages: $('result-stages'), legend: $('timeline-legend'), next: $('next'),
   summary: $('summary'), summaryBody: $('summary-body'), summarySeed: $('summary-seed'),
   hudRound: $('hud-round'), hudScore: $('hud-score'), hudPhase: $('hud-phase'), hudTime: $('hud-time'), hudSpeed: $('hud-speed'),
 };
@@ -337,13 +353,23 @@ function showResult() {
   if (verdict.kind === 'early') parts.push(`진입 ${verdict.lead.toFixed(1)} s 전, 정답 구간 이전`);
   const modelText = Object.entries(models).filter(([, v]) => v.kind !== 'curve_only').map(([name, v]) => {
     const verdictText = v.kind === 'hit' ? `탐지 (리드타임 ${v.lead.toFixed(1)} s)` :
-      { miss: '놓침', pass: '무경보', missing: '예측 없음' }[v.kind];
-    const episodes = v.falseEpisodes ? `오경보 ${v.falseEpisodes}회` : '';
+      { miss: '놓침', pass: '무경보', false: '오경보', missing: '예측 없음' }[v.kind];
+    const episodes = v.falseEpisodes ? (v.kind === 'false' ? `${v.falseEpisodes}회` : `오경보 ${v.falseEpisodes}회`) : '';
     return [name, verdictText, episodes].filter(Boolean).join(' ');
   }).join(' · ');
   if (modelText) parts.push(modelText);
   parts.push(`${sc.seq_id} / ${sc.track_id}`);
   el.resultDetail.textContent = parts.join(' · ');
+  el.resultStages.replaceChildren();
+  Object.entries(models).forEach(([name, v]) => {
+    if (v.confirmed === null || v.confirmed === undefined) return;
+    const badge = document.createElement('span');
+    const cls = v.confirmed ? 'confirmed' : v.warned ? 'warn-only' : (sc.type === 'cut_in' ? 'missed' : 'quiet');
+    badge.className = `stage-badge ${cls}`;
+    badge.textContent = `${name}: 예고 ${v.warned ? 'O' : 'X'} · 확정 ${v.confirmed ? 'O' : 'X'}`;
+    el.resultStages.appendChild(badge);
+  });
+  el.resultStages.hidden = !el.resultStages.childElementCount;
   setPhase('result', '라운드 종료');
   el.result.hidden = false;
   renderTimelineLegend(sc);
@@ -607,6 +633,8 @@ function drawTimelineAnimated(now) {
 }
 
 const PROB_COLORS = ['#7fc79a', '#8aaee9', '#d5a0db', '#e8c58b'];
+const THRESH_COLORS = { high_recall: '#f59f00', balanced: '#e03131' };
+const fmtThresh = (v) => Number(v.toFixed(4)).toString();
 
 function timelineModels(sc) {
   const { models, models_info: info } = state.bundle.meta;
@@ -619,6 +647,7 @@ function timelineModels(sc) {
       alarm: alarm?.some((p) => p != null) ? alarm : null,
       prob: pred?.prob?.some((p) => p != null) ? pred.prob : null,
       threshold: modelThreshold(pred, info?.[name]),
+      thresholds: modelThresholds(pred, info?.[name]),
       color: PROB_COLORS[index % PROB_COLORS.length],
     };
   });
@@ -638,9 +667,13 @@ function renderTimelineLegend(sc) {
   };
   if (localWindow(sc)) add('window', '정답 구간');
   if (state.pressFrame !== null) add('user', '내 반응');
-  models.forEach(({ name, label, alarm, prob, threshold, color }) => {
+  models.forEach(({ name, label, alarm, prob, thresholds, color }) => {
     if (alarm) add('alarm', `${name} 경보`, label);
-    if (prob) add('prob', `${name} 확률${threshold === null ? '' : ` · 임계값 ${threshold}`}`, label, color);
+    if (prob) {
+      add('prob', `${name} 확률`, label, color);
+      if (thresholds?.high_recall != null) add('thresh-hr', `${name} 예고 (Op-HighRecall) ${fmtThresh(thresholds.high_recall)}`, label);
+      if (thresholds?.balanced != null) add('thresh-bal', `${name} 확정 (Op-Balanced) ${fmtThresh(thresholds.balanced)}`, label);
+    }
   });
   const alarmCount = models.filter((model) => model.alarm).length;
   el.timeline.style.height = `${Math.max(190, 80 + alarmCount * 18)}px`;
@@ -684,19 +717,24 @@ function drawTimeline(progress) {
       ctx.fillRect(X(i) - cellW / 2, y0, cellW, rowH);
     });
   });
-  models.filter((model) => model.prob).forEach(({ prob, threshold, color }) => {
-    ctx.strokeStyle = color;
-    if (threshold !== null) {
-      ctx.globalAlpha = 0.55;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 4]);
+  const probModels = models.filter((model) => model.prob);
+  probModels.forEach(({ prob, thresholds, color }, idx) => {
+    const drawRef = (val, refColor, dash) => {
+      if (val === null || val === undefined) return;
+      ctx.strokeStyle = refColor;
+      ctx.globalAlpha = idx === probModels.length - 1 ? 0.85 : 0.45;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash(dash);
       ctx.beginPath();
-      ctx.moveTo(padL, Y(threshold));
-      ctx.lineTo(w - padR, Y(threshold));
+      ctx.moveTo(padL, Y(val));
+      ctx.lineTo(w - padR, Y(val));
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
-    }
+    };
+    drawRef(thresholds?.high_recall, THRESH_COLORS.high_recall, [4, 4]);
+    drawRef(thresholds?.balanced, THRESH_COLORS.balanced, [6, 3]);
+    ctx.strokeStyle = color;
     ctx.lineWidth = 1.5;
     ctx.fillStyle = color;
     ctx.beginPath();

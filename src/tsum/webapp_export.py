@@ -27,7 +27,10 @@ import pandas as pd
 
 from tsum.schema import (
     AV2_ATTRIBUTION,
+    CURVE_DEG,
+    CURVE_STEPS,
     HZ,
+    KAPPA_ABS_MAX,
     LABEL_FRAMES,
     LANE_WIDTH,
     PRED_STEPS,
@@ -45,15 +48,13 @@ SCENARIO_TYPES: tuple[str, ...] = ("cut_in", "hard_negative", "curve")
 HARDNEG_REASON_ORDER: tuple[str, ...] = ("lane_encroachment", "crossing")
 LABEL_REQUIRED: tuple[str, ...] = ("seq_id", "track_id", "event_type", "t_cross_idx")
 HARDNEG_REQUIRED: tuple[str, ...] = ("seq_id", "track_id", "t_cross_idx", "reason", "x_at_cross")
-CURVE_YAW_DEG: float = 5.0
 CURVE_BEFORE_STEPS: int = 20  # curve strength measured over [t_ref - 2 s, t_ref + 3 s] = 5 s
 LEAD_IN_STEPS: int = 50  # 5 s of playback before the decision frame
-MIN_REVEAL_STEPS: int = 20  # at least 2 s of real follow-up after the decision frame
+MIN_REVEAL_STEPS: int = 10  # at least 1 s of real follow-up (up to 20-30 steps when available)
 VIEW_X: tuple[float, float] = (-20.0, 60.0)
 VIEW_Y_ABS: float = 20.0
 KAPPA_WINDOW: int = 5
 KAPPA_MIN_SPEED: float = 1.5
-KAPPA_ABS_MAX: float = 0.05
 HEADING_HALF_SPAN: int = 2
 HEADING_MIN_MOVE_M: float = 0.4
 SIMULATION_NOTE = "AV2 정답 관측 궤적 기반 시뮬레이션"
@@ -70,6 +71,24 @@ def normalize_id(value: Any) -> str:
 
 def _normalize_ids(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(seq_id=df["seq_id"].map(normalize_id), track_id=df["track_id"].map(normalize_id))
+
+
+def filter_preds_by_seqs(df: pd.DataFrame, target_seqs: set[str]) -> pd.DataFrame:
+    """Filter `df` to `target_seqs` via unique() so millions of rows are not string-mapped."""
+    if not target_seqs or df.empty:
+        return df.iloc[0:0]
+    raw = [u for u in df["seq_id"].unique() if pd.notna(u) and normalize_id(u) in target_seqs]
+    return df.loc[df["seq_id"].isin(raw)] if raw else df.iloc[0:0]
+
+
+def _apply_platt_scalar(p: float, cal: dict[str, float]) -> float:
+    """Strictly monotonic Platt scaling sigmoid(a * logit(clip(p, 1e-6, 1-1e-6)) + b) with a > 0."""
+    a, b = float(cal["a"]), float(cal["b"])
+    if not (math.isfinite(a) and math.isfinite(b) and a > 0.0):
+        raise ValueError(f"Invalid Platt calibrator (requires finite a > 0, b): {cal!r}")
+    pc = float(np.clip(float(p), 1e-6, 1.0 - 1e-6))
+    z = a * math.log(pc / (1.0 - pc)) + b
+    return 1.0 / (1.0 + math.exp(-z)) if z >= 0.0 else math.exp(z) / (1.0 + math.exp(z))
 
 
 @dataclass(frozen=True)
@@ -126,7 +145,7 @@ def load_shard(shard_path: Path) -> Shard:
     )
 
 
-def max_yaw_change_5s(ego_pose: np.ndarray, window: int = int(round(5.0 * HZ)), chunk: int = 4096) -> np.ndarray:
+def max_yaw_change_5s(ego_pose: np.ndarray, window: int = CURVE_STEPS, chunk: int = 4096) -> np.ndarray:
     """Max absolute ego heading change (rad) over any `window`-step span, per sequence (row-chunked)."""
     n = ego_pose.shape[0]
     out = np.empty(n, dtype=np.float64)
@@ -239,8 +258,7 @@ class PredIndex:
             if not cols:
                 raise ValueError(f"model_preds[{name}] needs an 'alarm' or 'prob' column")
             self.cols[name] = cols
-            seq = df["seq_id"].astype(str).map(normalize_id)
-            df = df.loc[seq.isin(seq_filter).to_numpy(), ["seq_id", "track_id", "timestep", *sorted(cols)]]
+            df = filter_preds_by_seqs(df, seq_filter)[["seq_id", "track_id", "timestep", *sorted(cols)]]
             df = _normalize_ids(df)
             ts = pd.to_numeric(df["timestep"], errors="coerce")
             if ts.isna().any() or (ts % 1 != 0).any() or ((ts < 0) | (ts >= n_steps)).any():
@@ -260,7 +278,10 @@ class PredIndex:
                 groups[key] = {c: grp[c].to_numpy() for c in ("timestep", *sorted(cols))}
             self.data[name] = groups
 
-    def series(self, name: str, key: tuple[str, str], col: str, t0: int, n: int) -> list[Any] | None:
+    def series(
+        self, name: str, key: tuple[str, str], col: str, t0: int, n: int,
+        cal: dict[str, float] | None = None,
+    ) -> list[Any] | None:
         if col not in self.cols[name]:
             return None
         out: list[Any] = [None] * n
@@ -270,7 +291,12 @@ class PredIndex:
         for t, v in zip(grp["timestep"].tolist(), grp[col].tolist()):
             i = t - t0
             if 0 <= i < n and v is not None and math.isfinite(float(v)):
-                out[i] = int(v) if col == "alarm" else round(float(v), 4)
+                if col == "alarm":
+                    out[i] = int(v)
+                elif cal is not None:
+                    out[i] = round(_apply_platt_scalar(float(v), cal), 6)
+                else:
+                    out[i] = round(float(v), 4)
         return out
 
     def covers(self, key: tuple[str, str], lo: int, hi: int) -> bool:
@@ -338,14 +364,14 @@ def _curve_ref(heading_row: np.ndarray, n_steps: int) -> tuple[int, float] | Non
     ts = np.arange(lo, hi + 1)
     change = np.abs(h[np.minimum(ts + PRED_STEPS, n_steps - 1)] - h[ts - CURVE_BEFORE_STEPS])
     k = int(np.argmax(change))
-    if change[k] < math.radians(CURVE_YAW_DEG):
+    if change[k] < math.radians(CURVE_DEG):
         return None
     return int(ts[k]), math.degrees(float(change[k]))
 
 
 def _curve_candidates(
     shard: Shard, curved_rows: list[int], blocked_seqs: set[str], hardneg: pd.DataFrame,
-    preds: PredIndex, require_preds: bool, rng: np.random.Generator, n_need: int,
+    preds: PredIndex | None, require_preds: bool, rng: np.random.Generator, n_need: int,
 ) -> list[dict[str, Any]]:
     if n_need <= 0:
         return []
@@ -366,7 +392,7 @@ def _curve_candidates(
         if hit is None:
             continue
         slot, track_id = hit
-        if require_preds and not preds.covers((seq_id, track_id), t_ref - LABEL_FRAMES, t_ref):
+        if require_preds and preds is not None and not preds.covers((seq_id, track_id), t_ref - LABEL_FRAMES, t_ref):
             continue
         out.append({"type": "curve", "subtype": "curve_non_cutin", "seq_id": seq_id, "track_id": track_id,
                     "row": row, "slot": slot, "t_ref": t_ref, "yaw_deg": round(yaw_deg, 2)})
@@ -401,7 +427,10 @@ def _sample_hardneg(cands: list[dict[str, Any]], n: int, rng: np.random.Generato
     return picked
 
 
-def _scenario_payload(shard: Shard, cand: dict[str, Any], preds: PredIndex) -> dict[str, Any]:
+def _scenario_payload(
+    shard: Shard, cand: dict[str, Any], preds: PredIndex,
+    platt_calibrators: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     row, t_ref = cand["row"], cand["t_ref"]
     t0 = max(0, t_ref - LEAD_IN_STEPS)
     t_end = min(shard.n_steps - 1, t_ref + PRED_STEPS)
@@ -427,8 +456,10 @@ def _scenario_payload(shard: Shard, cand: dict[str, Any], preds: PredIndex) -> d
     agents.sort(key=lambda a: (not a["is_target"], a["track_id"]))
 
     key = (cand["seq_id"], cand["track_id"])
+    cals = platt_calibrators or {}
     predictions = {name: {"alarm": preds.series(name, key, "alarm", t0, n),
-                          "prob": preds.series(name, key, "prob", t0, n)} for name in preds.models}
+                          "prob": preds.series(name, key, "prob", t0, n, cal=cals.get(name))}
+                   for name in preds.models}
 
     is_cut = cand["type"] == "cut_in"
     payload: dict[str, Any] = {
@@ -470,17 +501,25 @@ def export_webapp_bundle(
     seed: int = 42,
     require_preds: bool = True,
     model_info: dict[str, dict[str, Any]] | None = None,
+    platt_calibrators: dict[str, dict[str, float]] | None = None,
 ) -> Path:
     """Write a seeded, stratified 10 Hz scenario bundle (`meta`, `scenarios`) for the webapp.
 
     Strata: labelled `cut_in` events and hard negatives with the decision frame in the main window
-    (and >= 2 s of follow-up), plus curved non-cut-in scenes (>= 5 deg ego yaw change around the
+    (and >= 1 s of follow-up), plus curved non-cut-in scenes (>= 5 deg ego yaw change around the
     decision frame). Negatives never come from sequences that contain any labelled cut-in/ambiguous
     event; track fragments are skipped; hard negatives must cross inside the ROI (0-35 m ahead) and
     are split evenly across reasons. With `require_preds` and model tables given, every model must
     have predictions for the target in the 2.5 s before the decision frame. When a stratum has fewer
     candidates than requested, every available candidate is kept with its type tag.
     """
+    for name, df in model_preds.items():
+        validate_dataframe(df, ("seq_id", "track_id", "timestep"), f"model_preds[{name}]")
+        if not ({"alarm", "prob"} & set(df.columns)):
+            raise ValueError(f"model_preds[{name}] needs an 'alarm' or 'prob' column")
+    for cal in (platt_calibrators or {}).values():
+        _apply_platt_scalar(0.5, cal)
+
     shard = load_shard(Path(shard_path))
     labels_all = _load_csv(Path(labels_csv), LABEL_REQUIRED, "labels_csv")
     labels = labels_all[labels_all["event_type"] == "cut_in"]
@@ -490,33 +529,77 @@ def export_webapp_bundle(
 
     yaw = max_yaw_change_5s(shard.ego_pose)
     row_to_seq = {r: s for s, r in shard.seq_to_row.items()}
-    curved_rows = [int(r) for r in np.flatnonzero(yaw >= math.radians(CURVE_YAW_DEG)) if int(r) in row_to_seq]
-    seq_filter = set(labels["seq_id"]) | set(hardneg["seq_id"]) | {row_to_seq[r] for r in curved_rows}
-    preds = PredIndex(model_preds, seq_filter, shard.n_steps)
-    need_preds = require_preds and bool(preds.models)
+    curved_rows = [int(r) for r in np.flatnonzero(yaw >= math.radians(CURVE_DEG)) if int(r) in row_to_seq]
 
-    def has_preds(c: dict[str, Any]) -> bool:
-        return not need_preds or preds.covers((c["seq_id"], c["track_id"]), c["t_ref"] - LABEL_FRAMES, c["t_ref"])
+    cut_cands = _event_candidates(shard, labels, "cut_in", set())
+    hn_cands = _event_candidates(shard, hardneg, "hard_negative", event_seqs)
+    need_preds = require_preds and bool(model_preds)
+    if need_preds:
+        common_seqs = set.intersection(*(
+            {normalize_id(u) for u in df["seq_id"].unique() if pd.notna(u)}
+            for df in model_preds.values()
+        ))
+        cut_cands = [c for c in cut_cands if c["seq_id"] in common_seqs]
+        hn_cands = [c for c in hn_cands if c["seq_id"] in common_seqs]
+        curved_rows = [r for r in curved_rows if row_to_seq[r] in common_seqs]
 
-    cut_cands = [c for c in _event_candidates(shard, labels, "cut_in", set()) if has_preds(c)]
-    hn_cands = [c for c in _event_candidates(shard, hardneg, "hard_negative", event_seqs) if has_preds(c)]
     rng = np.random.default_rng(seed)
     chosen = (
         _sample(cut_cands, n_cutin, rng)
         + _sample_hardneg(hn_cands, n_hardneg, rng)
-        + _curve_candidates(shard, curved_rows, event_seqs, hardneg, preds, need_preds, rng, n_curve)
+        + _curve_candidates(shard, curved_rows, event_seqs, hardneg, None, False, rng, n_curve)
     )
-    scenarios = [_scenario_payload(shard, cand, preds) for cand in chosen]
+    preds = PredIndex(model_preds, {c["seq_id"] for c in chosen}, shard.n_steps)
+    if need_preds:
+        def covered(c: dict[str, Any], p: PredIndex) -> bool:
+            return p.covers((c["seq_id"], c["track_id"]), c["t_ref"] - LABEL_FRAMES, c["t_ref"])
+
+        uncovered = [c for c in chosen if not covered(c, preds)]
+        if uncovered:  # rare fallback: seq_id existed in preds, but target track missed [t_ref-25, t_ref]
+            cand_seqs = {c["seq_id"] for c in cut_cands} | {c["seq_id"] for c in hn_cands} | {
+                row_to_seq[r] for r in curved_rows
+            }
+            preds = PredIndex(model_preds, cand_seqs, shard.n_steps)
+            cut_cands = [c for c in cut_cands if covered(c, preds)]
+            hn_cands = [c for c in hn_cands if covered(c, preds)]
+            rng = np.random.default_rng(seed)
+            chosen = (
+                _sample(cut_cands, n_cutin, rng)
+                + _sample_hardneg(hn_cands, n_hardneg, rng)
+                + _curve_candidates(shard, curved_rows, event_seqs, hardneg, preds, True, rng, n_curve)
+            )
+    scenarios = [_scenario_payload(shard, cand, preds, platt_calibrators) for cand in chosen]
     actual = {kind: sum(sc["type"] == kind for sc in scenarios) for kind in SCENARIO_TYPES}
 
     info = {}
+    cals = platt_calibrators or {}
     for name in preds.models:
+        cal = cals.get(name)
         given = dict((model_info or {}).get(name, {}))
-        info[name] = {
+        thr_scalar = given.get("threshold")
+        thrs_raw = given.get("thresholds")
+        entry: dict[str, Any] = {
             "kind": given.get("kind", "prob" if "prob" in preds.cols[name] else "alarm"),
-            "threshold": given.get("threshold"),
+            "threshold": (
+                round(_apply_platt_scalar(float(thr_scalar), cal), 6)
+                if thr_scalar is not None and cal is not None
+                else thr_scalar
+            ),
             "label": given.get("label", name),
         }
+        if isinstance(thrs_raw, dict):
+            thrs_out = {
+                k: (
+                    round(_apply_platt_scalar(float(v), cal), 6)
+                    if v is not None and cal is not None
+                    else (float(v) if v is not None else None)
+                )
+                for k, v in thrs_raw.items()
+            }
+            entry["thresholds"] = thrs_out
+            if entry["threshold"] is None and thrs_out.get("high_recall") is not None:
+                entry["threshold"] = thrs_out["high_recall"]
+        info[name] = entry
     bundle = {
         "meta": {
             "version": BUNDLE_VERSION,

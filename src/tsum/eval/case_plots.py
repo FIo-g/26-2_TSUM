@@ -13,7 +13,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from tsum.schema import AV2_ATTRIBUTION, ERROR_CASE_COLS, HZ, LABEL_FRAMES, LANE_WIDTH, validate_dataframe  # noqa: E402
-from tsum.webapp_export import load_shard, normalize_id  # noqa: E402
+from tsum.webapp_export import filter_preds_by_seqs, load_shard, normalize_id  # noqa: E402
 
 CASE_TITLES: dict[str, str] = {
     "curve_fp_blocked": "Curve false alarm blocked (M3 alarm -> M6 quiet)",
@@ -79,13 +79,33 @@ def _index_case_preds(model_preds: dict[str, pd.DataFrame], keys: set[tuple[str,
     seqs = {s for s, _ in keys}
     out: dict[str, dict] = {}
     for name, df in model_preds.items():
-        seq = df["seq_id"].astype(str).map(normalize_id)
-        sub = df.loc[seq.isin(seqs).to_numpy()]
-        sub = sub.assign(seq_id=sub["seq_id"].astype(str).map(normalize_id),
-                         track_id=sub["track_id"].astype(str).map(normalize_id))
-        out[name] = {"cols": set(df.columns),
-                     "groups": {k: g for k, g in sub.groupby(["seq_id", "track_id"], sort=False) if k in keys}}
+        sub = filter_preds_by_seqs(df, seqs)
+        if not sub.empty:
+            sub = sub.assign(
+                seq_id=sub["seq_id"].astype(str).map(normalize_id),
+                track_id=sub["track_id"].astype(str).map(normalize_id),
+            )
+            groups = {k: g for k, g in sub.groupby(["seq_id", "track_id"], sort=False) if k in keys}
+        else:
+            groups = {}
+        out[name] = {"cols": set(df.columns), "groups": groups}
     return out
+
+
+def _resolve_thresholds(
+    thresholds: dict[str, dict[str, float]] | None, name: str,
+) -> tuple[float | None, float | None]:
+    if not thresholds:
+        return None, None
+    entry = thresholds.get(name) or thresholds.get(name.lower())
+    if not isinstance(entry, dict):
+        return None, None
+    hr = entry.get("op_high_recall", entry.get("high_recall"))
+    bal = entry.get("op_balanced", entry.get("balanced"))
+    return (
+        float(hr) if hr is not None and np.isfinite(float(hr)) else None,
+        float(bal) if bal is not None and np.isfinite(float(bal)) else None,
+    )
 
 
 def _series(index: dict, name: str, seq_id: str, track_id: str, col: str, n_steps: int) -> np.ndarray | None:
@@ -121,7 +141,13 @@ def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "x"
 
 
-def _plot_case(case: pd.Series, shard, index: dict, out_path: Path) -> Path:
+def _plot_case(
+    case: pd.Series,
+    shard,
+    index: dict,
+    out_path: Path,
+    thresholds: dict[str, dict[str, float]] | None = None,
+) -> Path:
     seq_id, track_id = normalize_id(case["seq_id"]), normalize_id(case["track_id"])
     row = shard.seq_to_row.get(seq_id)
     if row is None:
@@ -176,12 +202,23 @@ def _plot_case(case: pd.Series, shard, index: dict, out_path: Path) -> Path:
         band_y = 1.06 + 0.06 * k
         on = np.nan_to_num(alarm) > 0.5
         ax_tl.fill_between(t_axis, band_y, band_y + 0.04, where=on, step="mid", color="#5c677d", alpha=0.9)
-        ax_tl.text(-0.1, band_y + 0.02, f"{name} alarm", ha="right", va="center", fontsize=8)
+        ax_tl.text(
+            0.15, band_y + 0.02, f"{name} alarm", ha="left", va="center", fontsize=8,
+            bbox={"facecolor": "white", "alpha": 0.75, "edgecolor": "none", "pad": 0.5},
+        )
         drew = True
     for name, color in zip(PROB_MODELS, ("#7f8fa6", "#1f2a44")):
         prob = _series(index, name, seq_id, track_id, "prob", n_steps)
         if prob is not None:
             ax_tl.plot(t_axis, prob, color=color, lw=1.8, label=f"{name} prob")
+            hr, bal = _resolve_thresholds(thresholds, name)
+            alpha = 0.9 if name == "M6" else 0.55
+            if hr is not None:
+                ax_tl.axhline(hr, color="#e67700", lw=1.1, ls="--", alpha=alpha,
+                              label=f"{name} Op-HighRecall ({hr:.2f})")
+            if bal is not None:
+                ax_tl.axhline(bal, color="#c92a2a", lw=1.1, ls="-.", alpha=alpha,
+                              label=f"{name} Op-Balanced ({bal:.2f})")
             drew = True
     if not drew:
         ax_tl.text(0.5, 0.5, "no model predictions supplied", transform=ax_tl.transAxes,
@@ -192,7 +229,7 @@ def _plot_case(case: pd.Series, shard, index: dict, out_path: Path) -> Path:
     ax_tl.set_ylabel("cut-in probability")
     ax_tl.grid(alpha=0.25)
     if ax_tl.get_legend_handles_labels()[0]:
-        ax_tl.legend(loc="upper right", bbox_to_anchor=(1.0, 0.83), fontsize=8, frameon=False)
+        ax_tl.legend(loc="upper right", bbox_to_anchor=(1.0, 0.83), fontsize=7.5, frameon=False)
     m6 = case.get("m6_max_prob")
     m3 = case.get("m3_alarm_count")
     stats = [f"seq {seq_id}", f"track {track_id}"]
@@ -219,6 +256,7 @@ def plot_error_cases(
     model_preds: dict[str, pd.DataFrame],
     out_dir: Path,
     max_per_category: int = 3,
+    thresholds: dict[str, dict[str, float]] | None = None,
 ) -> list[Path]:
     """Save up to `max_per_category` BEV + probability-timeline PNGs per `case_type`."""
     _use_korean_font()
@@ -241,7 +279,7 @@ def plot_error_cases(
             name = (f"{_safe(case_type)}_{n_ok + 1:02d}_{_safe(normalize_id(case['seq_id']))}_"
                     f"{_safe(normalize_id(case['track_id']))}.png")
             try:
-                written.append(_plot_case(case, shard, index, out_dir / name))
+                written.append(_plot_case(case, shard, index, out_dir / name, thresholds=thresholds))
                 n_ok += 1
             except KeyError as exc:  # missing seq/track: record and try the next case of this type
                 skipped.append((case_type, str(case["seq_id"]), str(case["track_id"]), str(exc)))

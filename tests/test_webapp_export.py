@@ -5,8 +5,14 @@ import numpy as np
 import pandas as pd
 
 from tsum.eval.case_plots import plot_error_cases
-from tsum.schema import AV2_ATTRIBUTION, ERROR_CASE_COLS, WEBAPP_BUNDLE_REQUIRED_KEYS, make_mock_workspace
-from tsum.webapp_export import _mock_model_preds, export_webapp_bundle, normalize_id, vote_alarm_tables
+from tsum.schema import AV2_ATTRIBUTION, CURVE_STEPS, ERROR_CASE_COLS, WEBAPP_BUNDLE_REQUIRED_KEYS, make_mock_workspace
+from tsum.webapp_export import (
+    _mock_model_preds,
+    export_webapp_bundle,
+    max_yaw_change_5s,
+    normalize_id,
+    vote_alarm_tables,
+)
 
 
 def test_webapp_bundle_schema_and_seeded_order(tmp_path):
@@ -156,3 +162,147 @@ def test_plot_error_cases_skips_missing_tracks(tmp_path):
     assert len(figs) == 1 and "cutin_veh" in figs[0].name
     skipped = pd.read_csv(tmp_path / "figs" / "skipped_cases.csv")
     assert skipped["track_id"].tolist() == ["no_such_track"]
+
+
+def test_webapp_dual_thresholds_and_late_tcross_support(tmp_path):
+    # Review Focus #5: late t_cross=95 (and 99) included, dual thresholds preserved alongside alarm+prob,
+    # and app.js does NOT hide threshold lines when pred.alarm exists.
+    ws = make_mock_workspace(tmp_path, n_seqs=4)
+    lbl = pd.read_csv(ws["val_labels_csv"])
+    lbl.loc[0, ["t_start_idx", "t_cross_idx", "t_end_idx"]] = [70, 95, 95]
+    late_lbl = tmp_path / "late_labels.csv"
+    lbl.to_csv(late_lbl, index=False)
+    m6_df = pd.DataFrame([
+        {"seq_id": ws["cutin_seq_id"], "track_id": "cutin_veh", "timestep": t, "prob": 0.65, "alarm": 1}
+        for t in range(70, 96)
+    ])
+    out = export_webapp_bundle(
+        ws["cache_val"], late_lbl, ws["val_hardneg_csv"],
+        model_preds={"M6": m6_df}, out_json=tmp_path / "bundle.json",
+        n_cutin=1, n_hardneg=1, n_curve=1, seed=42,
+        model_info={"M6": {"label": "M6", "threshold": 0.25, "thresholds": {"high_recall": 0.25, "balanced": 0.60}}},
+    )
+    data = json.loads(out.read_text(encoding="utf-8"))
+    cutins = [s for s in data["scenarios"] if s["type"] == "cut_in"]
+    assert len(cutins) == 1 and cutins[0]["t_cross"] == 95
+    assert data["meta"]["models_info"]["M6"]["thresholds"] == {"high_recall": 0.25, "balanced": 0.60}
+
+    lbl.loc[0, ["t_start_idx", "t_cross_idx", "t_end_idx"]] = [74, 99, 99]
+    lbl.to_csv(late_lbl, index=False)
+    m6_99 = pd.DataFrame([
+        {"seq_id": ws["cutin_seq_id"], "track_id": "cutin_veh", "timestep": t, "prob": 0.70, "alarm": 1}
+        for t in range(74, 100)
+    ])
+    out99 = export_webapp_bundle(
+        ws["cache_val"], late_lbl, ws["val_hardneg_csv"],
+        model_preds={"M6": m6_99}, out_json=tmp_path / "bundle99.json",
+        n_cutin=1, n_hardneg=0, n_curve=0, seed=42,
+    )
+    assert json.loads(out99.read_text(encoding="utf-8"))["scenarios"][0]["t_cross"] == 99
+
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "webapp/app.js").read_text(encoding="utf-8")
+    html = (root / "webapp/index.html").read_text(encoding="utf-8")
+    assert "!pred.alarm" not in js
+    assert "high_recall" in js and "balanced" in js
+    assert "false: '오경보'" in js
+    assert "예고" in js and "확정" in js
+    assert "result-stages" in html and "result-stages" in js
+
+
+def test_webapp_platt_calibration_monotonic_and_preserves_alarms(tmp_path):
+    ws = make_mock_workspace(tmp_path, n_seqs=2)
+    preds = _mock_preds(ws, [(ws["cutin_seq_id"], "cutin_veh")])
+    cal = {"M6": {"a": 1.4, "b": -0.8}}
+    raw_info = {"M6": {"label": "M6", "thresholds": {"high_recall": 0.25, "balanced": 0.60}}}
+
+    out = export_webapp_bundle(
+        ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
+        model_preds={"M6": preds}, out_json=tmp_path / "cal.json",
+        n_cutin=1, n_hardneg=0, n_curve=0, seed=42,
+        model_info=raw_info, platt_calibrators=cal,
+    )
+    data = json.loads(out.read_text(encoding="utf-8"))
+    info = data["meta"]["models_info"]["M6"]
+    hr_cal = info["thresholds"]["high_recall"]
+    bal_cal = info["thresholds"]["balanced"]
+    assert 0.0 < hr_cal < bal_cal < 1.0
+    assert info["threshold"] == hr_cal
+    m6_pred = data["scenarios"][0]["predictions"]["M6"]
+    sc0 = data["scenarios"][0]
+    t0, n = sc0["t0"], sc0["n_frames"]
+    expected_alarm = [None] * (20 - t0) + [
+        int(np.clip((t - 30) / 30.0, 0.0, 1.0) >= 0.5) for t in range(max(20, t0), t0 + n)
+    ]
+    assert m6_pred["alarm"] == expected_alarm
+    # Raw prob=0.5 at timestep 45 -> sigmoid(1.4 * 0 - 0.8) = sigmoid(-0.8) ~= 0.310026
+    idx45 = 45 - t0
+    assert abs(m6_pred["prob"][idx45] - (1.0 / (1.0 + np.exp(0.8)))) < 1e-5
+
+    try:
+        export_webapp_bundle(
+            ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
+            model_preds={"M6": preds}, out_json=tmp_path / "bad.json",
+            n_cutin=1, n_hardneg=0, n_curve=0,
+            platt_calibrators={"M6": {"a": -1.0, "b": 0.0}},
+        )
+    except ValueError as exc:
+        assert "Platt" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("non-positive Platt slope must raise ValueError")
+
+
+def test_webapp_export_avoids_full_scan_uses_49_step_curve_and_plots_thresholds(tmp_path, monkeypatch):
+    # Verify CURVE_STEPS=49 alignment
+    ego = np.zeros((1, 110, 3), dtype=np.float64)
+    ego[0, 49, 2] = np.radians(6.0)
+    assert np.degrees(max_yaw_change_5s(ego)[0]) >= 5.0
+    assert CURVE_STEPS == 49
+
+    ws = make_mock_workspace(tmp_path, n_seqs=4)
+    # Build large unchosen seq predictions (2,000 rows) to ensure neither export nor case_plots scans them row-by-row
+    cutin_rows = _mock_preds(ws, [(ws["cutin_seq_id"], "cutin_veh")])
+    unchosen = pd.DataFrame({
+        "seq_id": ["unchosen_seq"] * 2000,
+        "track_id": [f"t_{i}" for i in range(2000)],
+        "timestep": [50] * 2000,
+        "prob": [0.2] * 2000,
+        "alarm": [0] * 2000,
+    })
+    big_preds = pd.concat([cutin_rows, unchosen], ignore_index=True)
+
+    import tsum.webapp_export as we
+    import tsum.eval.case_plots as cp
+
+    calls = 0
+    orig_norm = we.normalize_id
+
+    def counted_norm(val):
+        nonlocal calls
+        calls += 1
+        return orig_norm(val)
+
+    monkeypatch.setattr(we, "normalize_id", counted_norm)
+    monkeypatch.setattr(cp, "normalize_id", counted_norm)
+
+    export_webapp_bundle(
+        ws["cache_val"], ws["val_labels_csv"], ws["val_hardneg_csv"],
+        model_preds={"M6": big_preds}, out_json=tmp_path / "fast.json",
+        n_cutin=1, n_hardneg=0, n_curve=0, require_preds=True,
+    )
+    assert calls < 400  # 2,000 unchosen rows were never normalized row-by-row
+
+    calls = 0
+    cases = tmp_path / "error_cases.csv"
+    pd.DataFrame([{
+        "case_type": "hardneg_fp_blocked", "seq_id": ws["cutin_seq_id"],
+        "track_id": "cutin_veh", "t_cross_idx": 55,
+        "m3_alarm_count": 2, "m6_max_prob": 0.85, "note": "dual-lines",
+    }], columns=ERROR_CASE_COLS).to_csv(cases, index=False)
+    figs = plot_error_cases(
+        cases, ws["cache_val"], {"M3": cutin_rows, "M6": big_preds}, tmp_path / "figs",
+        max_per_category=1,
+        thresholds={"M6": {"op_high_recall": 0.25, "op_balanced": 0.60}},
+    )
+    assert len(figs) == 1 and figs[0].stat().st_size > 0
+    assert calls < 500
