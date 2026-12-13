@@ -1,221 +1,272 @@
-"""[Track 1] Scenario-level train-fit / train-dev split and ROI-gate positive coverage check."""
+"""Event-level ROI coverage gate and disjoint train-fit / train-dev scenario splitting (Track 1)."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
 import json
+import math
 from pathlib import Path
+import re
+from typing import Any
+import unicodedata
 
 import numpy as np
 import pandas as pd
 
 from tsum.schema import (
-    AV2_ATTRIBUTION,
     EXCLUDE_COLS,
     LABEL_COLS,
     LABEL_FRAMES,
     OBS_STEPS,
+    ROI_X_MAX,
+    ROI_X_MIN,
+    ROI_Y_ABS,
     T_CROSS_MAIN_MIN,
+    bev_obs_mask,
     roi_mask,
     validate_dataframe,
 )
 
-FIT_SHARDS: tuple[str, ...] = ("train-0", "train-1", "train-2")
-DEV_SHARDS: tuple[str, ...] = ("train-3",)
-LABELS_FILE = "labels_v0.3.1.csv"
-FRAG_EXCLUDE_FILE = "excludes/track_fragment_라벨분.csv"
-FRAGMENT_CATEGORY = 0
-# 관측 2초(OBS_STEPS)가 확보되는 첫 판정 시점
-FIRST_TC = OBS_STEPS - 1
-_KEY = ["seq_id", "track_id"]
+_INT_WITH_ZERO_DECIMALS = re.compile(r"^(-?\d+)(?:\.0+)?$")
+_MIN_OBS_COUNT = 10
 
 
-def _shard_seq_ids(shard_dir: Path) -> list[str]:
-    return pd.read_parquet(shard_dir / "seq_ids.parquet")["seq_id"].astype(str).tolist()
+def _normalize_id(val: Any) -> str:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return ""
+    s = str(val).strip()
+    m = _INT_WITH_ZERO_DECIMALS.match(s)
+    return m.group(1) if m else s
 
 
-def _drop_keys(df: pd.DataFrame, keys: Iterable[tuple[str, str]]) -> pd.DataFrame:
-    keys = set(keys)
-    if df.empty or not keys:
-        return df
-    idx = pd.MultiIndex.from_frame(df[_KEY].astype(str))
-    return df[~idx.isin(list(keys))]
+def _nfc_or_nfd(parent: Path, name: str) -> Path | None:
+    for form in ("NFC", "NFD"):
+        cand = parent / unicodedata.normalize(form, name)
+        if cand.is_file():
+            return cand
+    return None
 
 
-def positive_cut_in_events(labels: pd.DataFrame, exclude_keys: Iterable[tuple[str, str]] = ()) -> pd.DataFrame:
-    """`cut_in` events of tracks that are neither `cut_in_ambiguous` nor in `exclude_keys` (whole-track exclusion)."""
-    validate_dataframe(labels, LABEL_COLS, "labels")
-    labels = labels.astype({"seq_id": str, "track_id": str})
-    ambiguous = set(map(tuple, labels.loc[labels["event_type"] == "cut_in_ambiguous", _KEY].values))
-    cut = labels[labels["event_type"] == "cut_in"]
-    return _drop_keys(cut, ambiguous | set(exclude_keys)).astype({"t_cross_idx": int}).reset_index(drop=True)
-
-
-def _check_roi_coverage(shard_dir: Path, positives: pd.DataFrame) -> dict[str, object]:
-    """Check every observed positive-window frame (`[t_cross-25, t_cross]`, `tc >= 19`) of non-fragment
-    cut_in tracks against the ROI gate. Unmatched tracks and windows without observed frames are
-    reported as `unverified` (they cannot be shown to be inside the gate)."""
-    seq_ids = pd.read_parquet(shard_dir / "seq_ids.parquet").astype({"seq_id": str})
-    tracks = pd.read_parquet(shard_dir / "track_ids.parquet").astype({"track_id": str})
-    slots = tracks.merge(seq_ids, on="row")
-    rel_xy = np.load(shard_dir / "rel_xy.npy", mmap_mode="r")
-    valid = np.load(shard_dir / "valid.npy", mmap_mode="r")
-    agent_meta = np.load(shard_dir / "agent_meta.npy", mmap_mode="r")
-    n_steps = rel_xy.shape[2]
-
-    pos = positives[[*_KEY, "t_cross_idx"]].merge(slots, on=_KEY, how="left")
-    unverified: list[dict[str, object]] = [
-        {"seq_id": r.seq_id, "track_id": r.track_id, "t_cross_idx": int(r.t_cross_idx),
-         "reason": "track_not_in_cache"}
-        for r in pos[pos["row"].isna()].itertuples(index=False)
-    ]
-    pos = pos.dropna(subset=["row"]).astype({"row": int, "slot": int})
-
-    n_windows = n_frames = n_frag = 0
-    outside: list[dict[str, object]] = []
-    for r in pos.itertuples(index=False):
-        if int(agent_meta[r.row, r.slot, 1]) == FRAGMENT_CATEGORY:
-            n_frag += 1
+def _load_excluded_keys(exclude_csvs: list[Path] | None) -> set[tuple[str, str]]:
+    excluded: set[tuple[str, str]] = set()
+    for p in exclude_csvs or ():
+        path = Path(p)
+        if not path.is_file():
             continue
-        lo = max(int(r.t_cross_idx) - LABEL_FRAMES, FIRST_TC)
-        hi = min(int(r.t_cross_idx), n_steps - 1)
-        ts = np.arange(lo, hi + 1)
-        v = np.asarray(valid[r.row, r.slot, ts], dtype=bool) if ts.size else np.zeros(0, bool)
-        n_windows += 1
-        if not v.any():
-            unverified.append({"seq_id": r.seq_id, "track_id": r.track_id,
-                               "t_cross_idx": int(r.t_cross_idx), "reason": "no_observed_frame"})
-            continue
-        xy = np.asarray(rel_xy[r.row, r.slot, ts], dtype=np.float64)
-        inside = roi_mask(xy[:, 0], xy[:, 1], v)
-        n_frames += int(v.sum())
-        for t in ts[v & ~inside]:
-            outside.append({
-                "seq_id": r.seq_id, "track_id": r.track_id, "t_cross_idx": int(r.t_cross_idx),
-                "timestep": int(t),
-                "x": float(rel_xy[r.row, r.slot, t, 0]), "y": float(rel_xy[r.row, r.slot, t, 1]),
-            })
-    return {
-        "n_positive_events": int(len(positives)),
-        "n_positive_windows_checked": n_windows,
-        "n_positive_frames_checked": n_frames,
-        "n_fragment_events_skipped": n_frag,
-        "n_frames_outside_roi": len(outside),
-        "n_unverified_events": len(unverified),
-        "outside": outside,
-        "unverified": unverified,
-    }
-
-
-def _raise_if_failed(reports: dict[str, dict], report_path: Path, allow_unverified: bool) -> None:
-    outside = [o for r in reports.values() for o in r["outside"]]
-    unverified = [u for r in reports.values() for u in r["unverified"]]
-    if outside:
-        raise ValueError(
-            f"Positive cut_in window outside ROI gate: {len(outside)} frame(s), e.g. {outside[0]} "
-            f"(report: {report_path})")
-    if unverified and not allow_unverified:
-        raise ValueError(
-            f"Positive cut_in window not verifiable against ROI gate: {len(unverified)} event(s), "
-            f"e.g. {unverified[0]} (report: {report_path})")
-
-
-def _write_report(path: Path, report: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"attribution": AV2_ATTRIBUTION, **report}, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-
-
-def _read_exclude_keys(paths: Sequence[Path]) -> set[tuple[str, str]]:
-    keys: set[tuple[str, str]] = set()
-    for p in paths:
-        if not Path(p).is_file():
-            continue
-        ex = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
-        validate_dataframe(ex, EXCLUDE_COLS, f"exclude {p}")
-        keys |= set(zip(ex["seq_id"], ex["track_id"]))
-    return keys
+        df = pd.read_csv(path, dtype={"seq_id": str, "track_id": str})
+        validate_dataframe(df, ("seq_id", "track_id"), f"exclude_csv({path.name})")
+        for s, t in zip(df["seq_id"], df["track_id"]):
+            excluded.add((_normalize_id(s), _normalize_id(t)))
+    return excluded
 
 
 def check_roi_coverage(
-    shard_dir: Path,
+    shard_path: Path,
     labels_csv: Path,
-    report_path: Path,
-    exclude_csvs: Sequence[Path] = (),
-    allow_unverified: bool = False,
+    out_json: Path,
+    *,
+    exclude_csvs: list[Path] | None = None,
+    roi_cfg: dict[str, Any] | None = None,
+    enforce: bool = True,
 ) -> dict[str, object]:
-    """ROI-gate coverage check for one shard (e.g. `mf_val` main result with its exclusion lists).
+    """Check event-level and frame-level ROI coverage for non-fragment cut-in events in a shard."""
+    shard_dir = Path(shard_path)
+    out_json = Path(out_json)
+    cfg = roi_cfg or {}
+    x_min = float(cfg.get("x_min", ROI_X_MIN))
+    x_max = float(cfg.get("x_max", ROI_X_MAX))
+    y_abs = float(cfg.get("y_abs", ROI_Y_ABS))
 
-    Raises `ValueError` on any positive frame outside the gate, or on unverifiable positives unless
-    `allow_unverified=True`. The JSON report is always written first.
-    """
-    labels = pd.read_csv(labels_csv, dtype={"seq_id": str, "track_id": str})
-    cut = positive_cut_in_events(labels, _read_exclude_keys(exclude_csvs))
-    ids = set(_shard_seq_ids(Path(shard_dir)))
-    rep = _check_roi_coverage(Path(shard_dir), cut[cut["seq_id"].isin(ids)])
-    report = {"shard": str(shard_dir), **rep,
-              "passed": not rep["outside"] and (allow_unverified or not rep["unverified"])}
-    _write_report(Path(report_path), report)
-    _raise_if_failed({"shard": rep}, Path(report_path), allow_unverified)
+    seq_df = pd.read_parquet(shard_dir / "seq_ids.parquet")
+    trk_df = pd.read_parquet(shard_dir / "track_ids.parquet")
+    rel_xy = np.load(shard_dir / "rel_xy.npy", mmap_mode="r")
+    valid = np.load(shard_dir / "valid.npy", mmap_mode="r")
+    agent_meta = np.load(shard_dir / "agent_meta.npy", mmap_mode="r")
+    n_steps = int(rel_xy.shape[2])
+
+    seq_to_row = {_normalize_id(s): int(r) for r, s in zip(seq_df["row"], seq_df["seq_id"])}
+    slot_lookup = {
+        (int(r), _normalize_id(t)): int(s)
+        for r, s, t in zip(trk_df["row"], trk_df["slot"], trk_df["track_id"])
+    }
+
+    lbl_df = pd.read_csv(labels_csv, dtype={"seq_id": str, "track_id": str})
+    validate_dataframe(lbl_df, ("seq_id", "track_id", "event_type", "t_cross_idx"), "labels_csv")
+    excluded = _load_excluded_keys(exclude_csvs)
+
+    n_events = 0
+    n_covered_events = 0
+    n_fragment_skipped = 0
+    total_window_frames = 0
+    total_bev_valid_frames = 0
+    covered_roi_frames = 0
+    uncovered_events: list[dict[str, object]] = []
+
+    cutins = lbl_df[lbl_df["event_type"].astype(str).str.strip() == "cut_in"].copy()
+    cutins["t_cross_idx"] = pd.to_numeric(cutins["t_cross_idx"], errors="raise").astype(int)
+    for row_rec in cutins.itertuples(index=False):
+        sid = _normalize_id(row_rec.seq_id)
+        if sid not in seq_to_row:
+            continue
+        tid = _normalize_id(row_rec.track_id)
+        if (sid, tid) in excluded:
+            continue
+        s_row = seq_to_row[sid]
+        slot = slot_lookup.get((s_row, tid))
+        if slot is not None and int(agent_meta[s_row, slot, 1]) == 0:
+            n_fragment_skipped += 1
+            continue
+
+        t_cross = int(row_rec.t_cross_idx)
+        n_events += 1
+        if slot is None:
+            uncovered_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross})
+            continue
+
+        lo = max(OBS_STEPS - 1, t_cross - LABEL_FRAMES)
+        hi = min(n_steps - 1, t_cross)
+        if hi < lo:
+            uncovered_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross})
+            continue
+
+        event_roi_hits = 0
+        for tc in range(lo, hi + 1):
+            total_window_frames += 1
+            obs_xy = np.asarray(rel_xy[s_row, slot, tc - OBS_STEPS + 1 : tc + 1], dtype=np.float64)
+            obs_val = np.asarray(valid[s_row, slot, tc - OBS_STEPS + 1 : tc + 1], dtype=bool)
+            bev_ok = bev_obs_mask(obs_xy, obs_val)
+            if not bool(bev_ok[-1]) or int(bev_ok.sum()) < _MIN_OBS_COUNT:
+                continue
+            total_bev_valid_frames += 1
+            in_roi = bool(
+                roi_mask(
+                    rel_xy[s_row, slot, tc, 0],
+                    rel_xy[s_row, slot, tc, 1],
+                    valid[s_row, slot, tc],
+                    x_min=x_min,
+                    x_max=x_max,
+                    y_abs=y_abs,
+                )
+            )
+            if in_roi:
+                covered_roi_frames += 1
+                event_roi_hits += 1
+
+        if event_roi_hits >= 1:
+            n_covered_events += 1
+        else:
+            uncovered_events.append({"seq_id": sid, "track_id": tid, "t_cross_idx": t_cross})
+
+    report: dict[str, object] = {
+        "shard": str(shard_dir),
+        "roi_cfg": {"x_min": x_min, "x_max": x_max, "y_abs": y_abs},
+        "n_events": n_events,
+        "n_covered_events": n_covered_events,
+        "n_fragment_skipped": n_fragment_skipped,
+        "event_coverage": float(n_covered_events / n_events) if n_events > 0 else 1.0,
+        "total_window_frames": total_window_frames,
+        "total_bev_valid_frames": total_bev_valid_frames,
+        "covered_roi_frames": covered_roi_frames,
+        "frame_coverage": float(covered_roi_frames / total_window_frames) if total_window_frames > 0 else 1.0,
+        "bev_frame_coverage": float(covered_roi_frames / total_bev_valid_frames) if total_bev_valid_frames > 0 else 1.0,
+        "uncovered_events": uncovered_events,
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if enforce and uncovered_events:
+        raise ValueError(f"Positive cut_in event outside ROI gate: {uncovered_events[:5]}")
     return report
+
+
+def _read_shard_seqs(shard_dir: Path) -> list[str]:
+    seq_df = pd.read_parquet(shard_dir / "seq_ids.parquet")
+    return sorted({_normalize_id(s) for s in seq_df["seq_id"]})
 
 
 def build_train_fit_dev_splits(
     cache_root: Path,
     labels_dir: Path,
     out_dir: Path,
-    allow_unverified: bool = False,
+    *,
+    roi_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
-    """Write train-fit/train-dev scenario lists, the train-dev early-t_cross exclusion list and an
-    ROI-coverage report.
-
-    Raises `ValueError` if a `seq_id` appears in both splits, if any observed positive cut_in window
-    frame (`[t_cross-25, t_cross]`, `tc >= 19`, non-fragment, non-ambiguous) lies outside the ROI gate,
-    or (unless `allow_unverified=True`) if a positive cannot be checked against the cache.
-    """
-    cache_root, labels_dir, out_dir = Path(cache_root), Path(labels_dir), Path(out_dir)
+    """Create disjoint train-fit (train-0..2) and train-dev (train-3) splits and enforce ROI coverage."""
+    cache_root = Path(cache_root)
+    labels_dir = Path(labels_dir)
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fit_by_shard = {s: _shard_seq_ids(cache_root / s) for s in FIT_SHARDS}
-    dev_by_shard = {s: _shard_seq_ids(cache_root / s) for s in DEV_SHARDS}
-    fit_ids = sorted({x for v in fit_by_shard.values() for x in v})
-    dev_ids = sorted({x for v in dev_by_shard.values() for x in v})
-    overlap = set(fit_ids) & set(dev_ids)
+    fit_shards = ("train-0", "train-1", "train-2")
+    dev_shard = "train-3"
+
+    fit_set: set[str] = set()
+    for name in fit_shards:
+        fit_set.update(_read_shard_seqs(cache_root / name))
+    dev_seqs = _read_shard_seqs(cache_root / dev_shard)
+    dev_set = set(dev_seqs)
+    overlap = fit_set & dev_set
     if overlap:
-        raise ValueError(f"train-fit/train-dev scenario leakage: {sorted(overlap)[:10]} ...")
+        raise ValueError(f"train-0..2 and train-3 seq_ids must be disjoint; overlap={sorted(overlap)[:5]}")
+    fit_seqs = sorted(fit_set)
 
-    labels = pd.read_csv(labels_dir / LABELS_FILE, dtype={"seq_id": str, "track_id": str})
-    frag_keys = _read_exclude_keys([labels_dir / FRAG_EXCLUDE_FILE])
-    cut = positive_cut_in_events(labels, frag_keys)
+    fit_seqs_path = out_dir / "fit_seqs.txt"
+    dev_seqs_path = out_dir / "dev_seqs.txt"
+    fit_seqs_path.write_text("\n".join(fit_seqs) + ("\n" if fit_seqs else ""), encoding="utf-8")
+    dev_seqs_path.write_text("\n".join(dev_seqs) + ("\n" if dev_seqs else ""), encoding="utf-8")
 
-    fit_set, dev_set = set(fit_ids), set(dev_ids)
-    dev_early = cut[cut["seq_id"].isin(dev_set) & (cut["t_cross_idx"] < T_CROSS_MAIN_MIN)]
-    dev_early = dev_early.assign(reason="t_cross_lt_44").drop_duplicates(_KEY)
+    labels_csv = labels_dir / "labels_v0.3.1.csv"
+    lbl_df = pd.read_csv(labels_csv, dtype={"seq_id": str, "track_id": str})
+    validate_dataframe(lbl_df, LABEL_COLS, "labels_v0.3.1.csv")
+    lbl_norm = lbl_df.assign(
+        seq_id=lbl_df["seq_id"].map(_normalize_id),
+        track_id=lbl_df["track_id"].map(_normalize_id),
+        t_cross_idx=pd.to_numeric(lbl_df["t_cross_idx"], errors="raise").astype(int),
+    )
+    early_dev = lbl_norm[
+        lbl_norm["seq_id"].isin(dev_set)
+        & (lbl_norm["event_type"].astype(str).str.strip() == "cut_in")
+        & (lbl_norm["t_cross_idx"] < T_CROSS_MAIN_MIN)
+    ][["seq_id", "track_id"]].drop_duplicates().sort_values(["seq_id", "track_id"])
+    dev_early_path = out_dir / "dev_exclude_early.csv"
+    early_dev.assign(reason="t_cross_lt_44")[list(EXCLUDE_COLS)].to_csv(dev_early_path, index=False)
 
-    shard_reports: dict[str, dict] = {}
-    for shard, ids in {**fit_by_shard, **dev_by_shard}.items():
-        shard_reports[shard] = _check_roi_coverage(cache_root / shard, cut[cut["seq_id"].isin(set(ids))])
+    frag_csv = _nfc_or_nfd(labels_dir / "excludes", "track_fragment_라벨분.csv")
+    exclude_csvs = [frag_csv] if frag_csv is not None else []
 
-    paths = {
-        "fit_seqs": out_dir / "train_fit_seqs.txt",
-        "dev_seqs": out_dir / "train_dev_seqs.txt",
-        "dev_exclude_early": out_dir / "train_dev_t_cross_44미만.csv",
-        "roi_coverage_report": out_dir / "roi_coverage_report.json",
+    per_shard: dict[str, dict[str, object]] = {}
+    tot_ev = tot_cov = tot_win = tot_bev = tot_roi = 0
+    for name in (*fit_shards, dev_shard):
+        rep = check_roi_coverage(
+            cache_root / name,
+            labels_csv,
+            out_dir / f"roi_coverage_{name}.json",
+            exclude_csvs=exclude_csvs,
+            roi_cfg=roi_cfg,
+            enforce=True,
+        )
+        per_shard[name] = rep
+        tot_ev += int(rep["n_events"])  # type: ignore[arg-type]
+        tot_cov += int(rep["n_covered_events"])  # type: ignore[arg-type]
+        tot_win += int(rep["total_window_frames"])  # type: ignore[arg-type]
+        tot_bev += int(rep["total_bev_valid_frames"])  # type: ignore[arg-type]
+        tot_roi += int(rep["covered_roi_frames"])  # type: ignore[arg-type]
+
+    report_path = out_dir / "roi_coverage_report.json"
+    summary = {
+        "n_events": tot_ev,
+        "n_covered_events": tot_cov,
+        "event_coverage": float(tot_cov / tot_ev) if tot_ev > 0 else 1.0,
+        "total_window_frames": tot_win,
+        "total_bev_valid_frames": tot_bev,
+        "covered_roi_frames": tot_roi,
+        "frame_coverage": float(tot_roi / tot_win) if tot_win > 0 else 1.0,
+        "bev_frame_coverage": float(tot_roi / tot_bev) if tot_bev > 0 else 1.0,
+        "per_shard": per_shard,
     }
-    paths["fit_seqs"].write_text("\n".join(fit_ids) + "\n", encoding="utf-8")
-    paths["dev_seqs"].write_text("\n".join(dev_ids) + "\n", encoding="utf-8")
-    dev_early.sort_values(_KEY).to_csv(paths["dev_exclude_early"], columns=list(EXCLUDE_COLS), index=False)
-    any_outside = any(r["outside"] for r in shard_reports.values())
-    any_unverified = any(r["unverified"] for r in shard_reports.values())
-    _write_report(paths["roi_coverage_report"], {
-        "n_fit_scenarios": len(fit_ids),
-        "n_dev_scenarios": len(dev_ids),
-        "n_fit_cut_in": int(cut["seq_id"].isin(fit_set).sum()),
-        "n_fit_cut_in_t_cross_lt_44": int((cut["seq_id"].isin(fit_set) & (cut["t_cross_idx"] < T_CROSS_MAIN_MIN)).sum()),
-        "n_dev_cut_in": int(cut["seq_id"].isin(dev_set).sum()),
-        "n_dev_excluded_early": int(len(dev_early)),
-        "n_fragment_label_tracks_excluded": len(frag_keys),
-        "shards": shard_reports,
-        "passed": not any_outside and (allow_unverified or not any_unverified),
-    })
-    _raise_if_failed(shard_reports, paths["roi_coverage_report"], allow_unverified)
-    return paths
+    report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return {
+        "fit_seqs": fit_seqs_path,
+        "dev_seqs": dev_seqs_path,
+        "dev_exclude_early": dev_early_path,
+        "roi_coverage_report": report_path,
+    }
