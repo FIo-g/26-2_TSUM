@@ -1,6 +1,7 @@
 """Memory-safe 3-fold OOF Cut-In MLP (M6-A) fusing tabular features + 192d E2 embeddings."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import copy
 import json
 import math
@@ -179,13 +180,21 @@ def train_m6a_oof_and_predict(
     epochs: int = 20,
     batch_size: int = 1024,
     device: str = "cuda",
+    tabular_cols: Sequence[str] | None = None,
+    hidden: tuple[int, ...] = (128, 64),
+    regime: str = "A",
+    prob_col_name: str = "m6a_prob",
+    file_prefix: str = "m6a",
 ) -> dict[str, Path]:
     """Train 3-fold scenario-OOF `CutInMLP` with per-fold hard-neg retention & CPU streaming."""
+    if regime not in {"A", "B"}:
+        raise ValueError(f"regime must be 'A' or 'B', got {regime!r}")
+    tab_cols = tuple(tabular_cols) if tabular_cols is not None else _TABULAR_COLS
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for name, df, emb in (("fit", fit_df, fit_emb), ("dev", dev_df, dev_emb), ("val", val_df, val_emb)):
-        missing = [c for c in (*KEY_COLS, *_TABULAR_COLS) if c not in df.columns]
+        missing = [c for c in (*KEY_COLS, *tab_cols) if c not in df.columns]
         if missing:
             raise ValueError(f"{name}_df missing required columns: {missing}")
         if emb.ndim != 2 or emb.shape[0] != len(df):
@@ -202,10 +211,19 @@ def train_m6a_oof_and_predict(
     y_pos, is_ambig, is_hardneg = _parse_labels_and_hardnegs(fit_df, Path(labels_fit_csv), hardneg_fit_csv)
     folds = make_scenario_folds(fit_df["seq_id"].to_numpy(), y_pos.astype(np.int64), n_splits=n_folds)
 
-    fit_tab = fit_df[list(_TABULAR_COLS)].to_numpy(dtype=np.float32, copy=False)
-    dev_tab = dev_df[list(_TABULAR_COLS)].to_numpy(dtype=np.float32, copy=False)
-    val_tab = val_df[list(_TABULAR_COLS)].to_numpy(dtype=np.float32, copy=False)
-    in_dim = len(_TABULAR_COLS) + int(fit_emb.shape[1])
+    k10 = pd.to_numeric(fit_df["kappa_ego"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64) if "kappa_ego" in fit_df.columns else np.zeros(len(fit_df))
+    k20 = pd.to_numeric(fit_df["kappa_ego_20"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64) if "kappa_ego_20" in fit_df.columns else np.zeros(len(fit_df))
+    is_curve_fit = (np.abs(k10) >= 0.002) | (np.abs(k20) >= 0.002)
+    is_stat_fit = (
+        pd.to_numeric(fit_df["v_abs_10"], errors="coerce").fillna(99.0).to_numpy(dtype=np.float64) < 0.5
+        if "v_abs_10" in fit_df.columns
+        else np.zeros(len(fit_df), dtype=bool)
+    )
+
+    fit_tab = fit_df[list(tab_cols)].to_numpy(dtype=np.float32, copy=False)
+    dev_tab = dev_df[list(tab_cols)].to_numpy(dtype=np.float32, copy=False)
+    val_tab = val_df[list(tab_cols)].to_numpy(dtype=np.float32, copy=False)
+    in_dim = len(tab_cols) + int(fit_emb.shape[1])
 
     use_device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
     torch_device = torch.device(use_device)
@@ -235,10 +253,35 @@ def train_m6a_oof_and_predict(
             gen_tr = tr_keep[(~y_pos[tr_keep]) & (~is_hardneg[tr_keep])]
             max_gen = max(1, int(neg_ratio)) * max(len(pos_tr), 1)
             if len(gen_tr) > max_gen:
-                gen_tr = rng.choice(gen_tr, size=max_gen, replace=False)
+                if regime == "B":
+                    # Stratify ordinary negatives across (is_curve, is_stationary) buckets
+                    buckets = is_curve_fit[gen_tr].astype(np.int64) * 2 + is_stat_fit[gen_tr].astype(np.int64)
+                    counts = np.bincount(buckets, minlength=4)
+                    exact = counts * (max_gen / len(gen_tr))
+                    take = np.floor(exact).astype(np.int64)
+                    rem = max_gen - int(take.sum())
+                    if rem > 0:
+                        avail = np.flatnonzero((counts - take) > 0)
+                        w_b = np.where((exact - take)[avail] > 0, (exact - take)[avail], 1e-12)
+                        w_b /= w_b.sum()
+                        take[rng.choice(avail, size=rem, replace=False, p=w_b)] += 1
+                    parts = [
+                        rng.choice(gen_tr[buckets == b], size=int(take[b]), replace=False)
+                        for b in range(4) if take[b] > 0
+                    ]
+                    gen_tr = np.concatenate(parts) if parts else gen_tr[:max_gen]
+                else:
+                    gen_tr = rng.choice(gen_tr, size=max_gen, replace=False)
 
             sampled_tr = np.concatenate([pos_tr, hn_tr, gen_tr])
             y_tr = y_pos[sampled_tr].astype(np.float32)
+            sw_tr = np.ones(len(sampled_tr), dtype=np.float32)
+            if regime == "B":
+                c_s = is_curve_fit[sampled_tr]
+                h_s = is_hardneg[sampled_tr]
+                st_s = is_stat_fit[sampled_tr]
+                sw_tr[c_s & ((y_tr > 0.5) | h_s)] = 2.0
+                sw_tr[(y_tr < 0.5) & (~h_s) & (c_s | st_s)] = 1.5
 
             x_tr_raw = _assemble_chunk(fit_tab, fit_emb, sampled_tr)
             mean = x_tr_raw.mean(axis=0)
@@ -250,11 +293,14 @@ def train_m6a_oof_and_predict(
             va_eval_idx = va_idx[~is_ambig[va_idx]]
             y_va_eval = y_pos[va_eval_idx].astype(np.int64)
 
-            model = CutInMLP(in_dim=in_dim).to(torch_device)
+            model = CutInMLP(in_dim=in_dim, hidden=hidden).to(torch_device)
             n_pos = int(y_tr.sum())
             n_neg = len(y_tr) - n_pos
             pos_w = min(max(n_neg / max(n_pos, 1), 1.0), 5.0)
-            criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_w], dtype=torch.float32, device=torch_device))
+            criterion = nn.BCEWithLogitsLoss(
+                pos_weight=torch.tensor([pos_w], dtype=torch.float32, device=torch_device),
+                reduction="none",
+            )
             optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, int(epochs)))
 
@@ -271,8 +317,9 @@ def train_m6a_oof_and_predict(
                     b_sel = perm[b_lo : min(n_tr, b_lo + int(batch_size))]
                     xb = torch.from_numpy(x_tr[b_sel]).to(torch_device)
                     yb = torch.from_numpy(y_tr[b_sel]).to(torch_device)
+                    wb = torch.from_numpy(sw_tr[b_sel]).to(torch_device)
                     optimizer.zero_grad(set_to_none=True)
-                    loss = criterion(model(xb), yb)
+                    loss = (criterion(model(xb), yb) * wb).mean()
                     loss.backward()
                     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
@@ -308,14 +355,14 @@ def train_m6a_oof_and_predict(
     dev_prob = np.clip(dev_prob, 0.0, 1.0)
     val_prob = np.clip(val_prob, 0.0, 1.0)
 
-    oof_path = out_dir / "m6a_oof_fit.parquet"
-    dev_path = out_dir / "m6a_pred_dev.parquet"
-    val_path = out_dir / "m6a_pred_val.parquet"
-    metrics_path = out_dir / "m6a_metrics.json"
+    oof_path = out_dir / f"{file_prefix}_oof_fit.parquet"
+    dev_path = out_dir / f"{file_prefix}_pred_dev.parquet"
+    val_path = out_dir / f"{file_prefix}_pred_val.parquet"
+    metrics_path = out_dir / f"{file_prefix}_metrics.json"
 
-    fit_df[list(KEY_COLS)].assign(m6a_prob=oof_prob).to_parquet(oof_path, index=False)
-    dev_df[list(KEY_COLS)].assign(m6a_prob=dev_prob, prob=dev_prob).to_parquet(dev_path, index=False)
-    val_df[list(KEY_COLS)].assign(m6a_prob=val_prob, prob=val_prob).to_parquet(val_path, index=False)
+    fit_df[list(KEY_COLS)].assign(**{prob_col_name: oof_prob}).to_parquet(oof_path, index=False)
+    dev_df[list(KEY_COLS)].assign(**{prob_col_name: dev_prob, "prob": dev_prob}).to_parquet(dev_path, index=False)
+    val_df[list(KEY_COLS)].assign(**{prob_col_name: val_prob, "prob": val_prob}).to_parquet(val_path, index=False)
 
     non_ambig = ~is_ambig
     oof_ap = (
@@ -331,6 +378,10 @@ def train_m6a_oof_and_predict(
         "seeds": [int(s) for s in seeds],
         "n_folds": int(n_folds),
         "neg_ratio": int(neg_ratio),
+        "regime": regime,
+        "tabular_dim": len(tab_cols),
+        "in_dim": int(in_dim),
+        "hidden": [int(h) for h in hidden],
         "n_fit_rows": int(len(fit_df)),
         "n_fit_pos": int(y_pos.sum()),
         "n_fit_hardneg": int(is_hardneg.sum()),

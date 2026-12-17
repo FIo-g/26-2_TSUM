@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -18,9 +19,18 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from sklearn.metrics import average_precision_score, roc_auc_score  # noqa: E402
 import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
-from tsum.eval.operating_point import _use_korean_font, _write_table_pair  # noqa: E402
-from tsum.eval.pr_curve import _load_sehyun_ground_truth  # noqa: E402
+from tsum.eval.operating_point import (  # noqa: E402
+    _use_korean_font,
+    _write_table_pair,
+    evaluate_model_subsets,
+)
+from tsum.eval.pr_curve import (  # noqa: E402
+    _load_sehyun_ground_truth,
+    compute_episode_pr_curve,
+)
+from tsum.models.m6_v2 import audit_stationary_fp  # noqa: E402
 from tsum.models.m4_rule import (  # noqa: E402
     _build_non_frag_alarm_index,
     load_sehyun_modules,
@@ -1314,4 +1324,971 @@ def evaluate_simpl_benchmark(
         "alarm_csv": tables_dir / "opensource_alarm_tc49.csv",
         "system_csv": tables_dir / "opensource_system_comparison.csv",
         "figure": fig_path,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase-2: Exact Scenario-Wise Batched Sliding SIMPL Inference (tc=49..109)
+# ---------------------------------------------------------------------------
+
+
+def _build_city_lanes_once(
+    map_json: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build rotation-invariant anchor-local lanes `(N_l, 10, 16)` + city `(ctrs, vecs, map_pts)` once per scenario."""
+    lane_segments = map_json.get("lane_segments") or {}
+    lanes_list: list[np.ndarray] = []
+    city_ctrs: list[np.ndarray] = []
+    city_vecs: list[np.ndarray] = []
+    map_pts_list: list[np.ndarray] = []
+
+    for lane in lane_segments.values():
+        cl_raw = _lane_centerline_xy(lane)
+        if len(cl_raw) < 2:
+            continue
+        map_pts_list.append(cl_raw)
+        seg = np.hypot(np.diff(cl_raw[:, 0]), np.diff(cl_raw[:, 1]))
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        total_len = float(cum[-1])
+        if total_len <= 1e-6:
+            continue
+        num_segs = max(int(math.floor(total_len / SIMPL_SEG_LENGTH_M)), 1)
+        ds = total_len / num_segs
+
+        ltype_raw = str(lane.get("lane_type", "VEHICLE")).upper()
+        lt = (1.0, 0.0, 0.0) if ltype_raw == "VEHICLE" else ((0.0, 1.0, 0.0) if ltype_raw == "BIKE" else (0.0, 0.0, 1.0))
+        inter = 1.0 if bool(lane.get("is_intersection", False)) else 0.0
+        cl_mark = _encode_mark(lane.get("left_lane_mark_type"))
+        cr_mark = _encode_mark(lane.get("right_lane_mark_type"))
+        has_l = 0.0 if lane.get("left_neighbor_id") is None else 1.0
+        has_r = 0.0 if lane.get("right_neighbor_id") is None else 1.0
+        static_attr = np.array([inter, *lt, *cl_mark, *cr_mark, has_l, has_r], dtype=np.float32)
+
+        for i in range(num_segs):
+            s_grid = np.linspace(i * ds, (i + 1) * ds, SIMPL_SEG_N_NODE + 1)
+            pts = np.column_stack([np.interp(s_grid, cum, cl_raw[:, 0]), np.interp(s_grid, cum, cl_raw[:, 1])])
+            anch_pos = pts.mean(axis=0)
+            dv = pts[-1] - pts[0]
+            dv_norm = float(math.hypot(dv[0], dv[1]))
+            if dv_norm <= 1e-6:
+                continue
+            anch_vec = dv / dv_norm
+            anch_rot = np.array([[anch_vec[0], -anch_vec[1]], [anch_vec[1], anch_vec[0]]], dtype=np.float64)
+            pts_loc = (pts - anch_pos) @ anch_rot
+            n_ctrs = (0.5 * (pts_loc[:-1] + pts_loc[1:])).astype(np.float32)
+            n_vecs = (pts_loc[1:] - pts_loc[:-1]).astype(np.float32)
+            attr_rep = np.broadcast_to(static_attr[None, :], (SIMPL_SEG_N_NODE, 12))
+            lanes_list.append(np.concatenate([n_ctrs, n_vecs, attr_rep], axis=-1))
+            city_ctrs.append(anch_pos)
+            city_vecs.append(anch_vec)
+
+    map_pts = np.concatenate(map_pts_list, axis=0) if map_pts_list else np.zeros((0, 2), dtype=np.float64)
+    if not lanes_list:
+        return (
+            np.zeros((0, SIMPL_SEG_N_NODE, 16), dtype=np.float32),
+            np.zeros((0, 2), dtype=np.float64),
+            np.zeros((0, 2), dtype=np.float64),
+            map_pts,
+        )
+    return (
+        np.stack(lanes_list, axis=0).astype(np.float32),
+        np.asarray(city_ctrs, dtype=np.float64),
+        np.asarray(city_vecs, dtype=np.float64),
+        map_pts,
+    )
+
+
+def _parse_scenario_once(
+    scen_dir: Path,
+    seq_id: str,
+    *,
+    include_map: bool,
+    n_steps: int = 110,
+) -> dict[str, Any]:
+    """Parse AV2 scenario parquet & map JSON once into dense `(N_tr, n_steps)` arrays for fast sliding."""
+    scen_dir = Path(scen_dir)
+    pq_path = scen_dir / f"scenario_{seq_id}.parquet"
+    map_path = scen_dir / f"log_map_archive_{seq_id}.json"
+
+    df = pd.read_parquet(pq_path)
+    tids_raw = [normalize_id(t) for t in df["track_id"].astype(str)]
+    ts_all = pd.to_numeric(df["timestep"], errors="raise").to_numpy(dtype=np.int64)
+
+    focal_raw = None
+    if "focal_track_id" in df.columns and df["focal_track_id"].notna().any():
+        focal_raw = normalize_id(df["focal_track_id"].dropna().iloc[0])
+
+    # Preserve first-seen track order matching pandas groupby(sort=False)
+    tid_to_i: dict[str, int] = {}
+    tids: list[str] = []
+    tr_idx = np.empty(len(tids_raw), dtype=np.int64)
+    for k, tid in enumerate(tids_raw):
+        idx = tid_to_i.get(tid)
+        if idx is None:
+            idx = len(tids)
+            tid_to_i[tid] = idx
+            tids.append(tid)
+        tr_idx[k] = idx
+
+    n_tr = len(tids)
+    t_max = max(int(n_steps), int(ts_all.max()) + 1 if len(ts_all) else int(n_steps))
+    pos = np.zeros((n_tr, t_max, 2), dtype=np.float64)
+    ang = np.zeros((n_tr, t_max), dtype=np.float64)
+    vel = np.zeros((n_tr, t_max, 2), dtype=np.float64)
+    valid = np.zeros((n_tr, t_max), dtype=bool)
+    obj_cat = np.full(n_tr, 2, dtype=np.int32)
+    obj_type_oh = np.zeros((n_tr, 7), dtype=np.float64)
+
+    in_r = (ts_all >= 0) & (ts_all < t_max)
+    ri = tr_idx[in_r]
+    ti = ts_all[in_r]
+    pos[ri, ti, 0] = df["position_x"].to_numpy(dtype=np.float64)[in_r]
+    pos[ri, ti, 1] = df["position_y"].to_numpy(dtype=np.float64)[in_r]
+    ang[ri, ti] = df["heading"].to_numpy(dtype=np.float64)[in_r]
+    if {"velocity_x", "velocity_y"}.issubset(df.columns):
+        vel[ri, ti, 0] = df["velocity_x"].to_numpy(dtype=np.float64)[in_r]
+        vel[ri, ti, 1] = df["velocity_y"].to_numpy(dtype=np.float64)[in_r]
+    valid[ri, ti] = True
+
+    seen = np.zeros(n_tr, dtype=bool)
+    cats_col = df["object_category"].to_numpy() if "object_category" in df.columns else None
+    types_col = df["object_type"].to_numpy() if "object_type" in df.columns else None
+    for k in range(len(tr_idx)):
+        i = int(tr_idx[k])
+        if seen[i]:
+            continue
+        seen[i] = True
+        if cats_col is not None:
+            obj_cat[i] = int(cats_col[k])
+        obj_type_oh[i] = _obj_type_onehot(types_col[k] if types_col is not None else "vehicle")
+
+    if include_map and map_path.is_file():
+        map_json = json.loads(map_path.read_text(encoding="utf-8"))
+        lanes_local, city_lane_ctrs, city_lane_vecs, map_pts = _build_city_lanes_once(map_json)
+    else:
+        lanes_local = np.zeros((0, SIMPL_SEG_N_NODE, 16), dtype=np.float32)
+        city_lane_ctrs = np.zeros((0, 2), dtype=np.float64)
+        city_lane_vecs = np.zeros((0, 2), dtype=np.float64)
+        map_pts = np.zeros((0, 2), dtype=np.float64)
+
+    # Precompute min distance to map per frame ONLY for low-priority tracks (cat in {0, 1})
+    far_dist = np.zeros((n_tr, t_max), dtype=np.float32)
+    if len(map_pts) > 0:
+        low_pri = np.flatnonzero((obj_cat == 0) | (obj_cat == 1))
+        if low_pri.size > 0:
+            mp_f32 = map_pts.astype(np.float32)
+            for i in low_pri:
+                if tids[i] == "AV" or tids[i] == focal_raw:
+                    continue
+                v_ts = np.flatnonzero(valid[i])
+                if v_ts.size == 0:
+                    continue
+                pts_i = pos[i, v_ts].astype(np.float32)
+                d2 = np.sum((pts_i[:, None, :] - mp_f32[None, :, :]) ** 2, axis=-1)
+                far_dist[i, v_ts] = np.sqrt(d2.min(axis=1))
+
+    return {
+        "seq_id": seq_id,
+        "tids": tids,
+        "tid_to_i": tid_to_i,
+        "focal_raw": focal_raw,
+        "pos": pos,
+        "ang": ang,
+        "vel": vel,
+        "valid": valid,
+        "obj_cat": obj_cat,
+        "obj_type_oh": obj_type_oh,
+        "far_dist": far_dist,
+        "has_map_pts": len(map_pts) > 0,
+        "lanes_local": lanes_local,
+        "city_lane_ctrs": city_lane_ctrs,
+        "city_lane_vecs": city_lane_vecs,
+    }
+
+
+def _slice_parsed_scenario_at_tc(
+    parsed: dict[str, Any],
+    tc: int,
+    required_track_ids: set[str],
+) -> dict[str, Any]:
+    """Slice pre-parsed scenario at timestep `tc` producing exact SIMPL actor/scene tensors."""
+    t0 = int(tc) - (SIMPL_OBS_LEN - 1)
+    if t0 < 0:
+        raise ValueError(f"SIMPL requires tc >= {SIMPL_OBS_LEN - 1}, got {tc}")
+    tids = parsed["tids"]
+    valid = parsed["valid"]
+    obj_cat = parsed["obj_cat"]
+    av_i_raw = parsed["tid_to_i"].get("AV")
+    if av_i_raw is None or not bool(valid[av_i_raw, tc]):
+        raise ValueError(f"Scenario {parsed['seq_id']} missing AV at tc={tc}")
+
+    present = [i for i in range(len(tids)) if bool(valid[i, tc])]
+    focal_raw = parsed["focal_raw"]
+    focal_i = parsed["tid_to_i"].get(focal_raw) if (focal_raw is not None and focal_raw != "AV") else None
+    if focal_i is not None and not bool(valid[focal_i, tc]):
+        focal_i = None
+
+    scored, unscored, frags = [], [], []
+    for i in present:
+        if i in (focal_i, av_i_raw):
+            continue
+        c = int(obj_cat[i])
+        if c == 3 and focal_i is None:
+            focal_i = i
+        elif c == 2:
+            scored.append(i)
+        elif c == 1:
+            unscored.append(i)
+        else:
+            frags.append(i)
+
+    if focal_i is None:
+        if scored:
+            focal_i = scored.pop(0)
+        elif unscored:
+            focal_i = unscored.pop(0)
+        else:
+            focal_i = av_i_raw
+
+    ordered: list[int] = []
+    for i in ([focal_i, av_i_raw] if focal_i != av_i_raw else [av_i_raw]) + scored + unscored + frags:
+        if i not in ordered:
+            ordered.append(i)
+
+    has_mp = bool(parsed["has_map_pts"])
+    far_dist = parsed["far_dist"]
+    pos_all = parsed["pos"]
+    ang_all = parsed["ang"]
+    vel_all = parsed["vel"]
+    type_all = parsed["obj_type_oh"]
+
+    kept_idx: list[int] = []
+    for i in ordered:
+        tid = tids[i]
+        if (
+            i not in (focal_i, av_i_raw)
+            and tid not in required_track_ids
+            and int(obj_cat[i]) in (0, 1)
+            and has_mp
+        ):
+            v_win = valid[i, t0 : tc + 1]
+            if v_win.any() and float(far_dist[i, t0 : tc + 1][v_win].min()) > SIMPL_FAR_DIST_M:
+                continue
+        kept_idx.append(i)
+
+    n_a = len(kept_idx)
+    trajs_pos = np.empty((n_a, SIMPL_OBS_LEN, 2), dtype=np.float64)
+    trajs_ang = np.empty((n_a, SIMPL_OBS_LEN), dtype=np.float64)
+    trajs_vel = np.zeros((n_a, SIMPL_OBS_LEN, 2), dtype=np.float64)
+    trajs_type = np.zeros((n_a, SIMPL_OBS_LEN, 7), dtype=np.float64)
+    has_flags = np.zeros((n_a, SIMPL_OBS_LEN), dtype=np.float64)
+    kept_tids = [tids[i] for i in kept_idx]
+
+    for k, i in enumerate(kept_idx):
+        vb = valid[i, t0 : tc + 1]
+        has_flags[k] = vb.astype(np.float64)
+        p_raw = np.where(vb[:, None], pos_all[i, t0 : tc + 1], 0.0)
+        a_raw = np.where(vb, ang_all[i, t0 : tc + 1], 0.0)
+        trajs_pos[k] = _padding_nn_1d(p_raw, vb)
+        trajs_ang[k] = _padding_nn_1d(a_raw, vb)
+        trajs_vel[k, vb] = vel_all[i, t0 : tc + 1][vb]
+        trajs_type[k, vb] = type_all[i]
+
+    av_idx = kept_tids.index("AV")
+    av_tc_xy = trajs_pos[av_idx, -1].copy()
+    av_tc_heading = float(trajs_ang[av_idx, -1])
+
+    orig_seq = trajs_pos[0, -1].copy()
+    theta_seq = float(trajs_ang[0, -1])
+    c_s, s_s = math.cos(theta_seq), math.sin(theta_seq)
+    rot_seq = np.array([[c_s, -s_s], [s_s, c_s]], dtype=np.float64)
+
+    pos_scene = (trajs_pos - orig_seq) @ rot_seq
+    ang_scene = trajs_ang - theta_seq
+    vel_scene = trajs_vel @ rot_seq
+
+    # Vectorized actor-local normalization across all N_a actors
+    trajs_ctrs = pos_scene[:, -1, :].copy()  # (N_a, 2)
+    th_a = ang_scene[:, -1]
+    ca = np.cos(th_a)
+    sa = np.sin(th_a)
+    trajs_vecs = np.stack([ca, sa], axis=-1)  # (N_a, 2)
+    dpos = pos_scene - trajs_ctrs[:, None, :]
+    pos_act = np.empty_like(pos_scene)
+    pos_act[..., 0] = dpos[..., 0] * ca[:, None] + dpos[..., 1] * sa[:, None]
+    pos_act[..., 1] = -dpos[..., 0] * sa[:, None] + dpos[..., 1] * ca[:, None]
+    ang_act = ang_scene - th_a[:, None]
+    vel_act = np.empty_like(vel_scene)
+    vel_act[..., 0] = vel_scene[..., 0] * ca[:, None] + vel_scene[..., 1] * sa[:, None]
+    vel_act[..., 1] = -vel_scene[..., 0] * sa[:, None] + vel_scene[..., 1] * ca[:, None]
+
+    disp = np.zeros_like(pos_act)
+    disp[:, 1:, :] = pos_act[:, 1:, :] - pos_act[:, :-1, :]
+    ang_cs = np.stack([np.cos(ang_act), np.sin(ang_act)], axis=-1)
+    act_feat = np.concatenate([disp, ang_cs, vel_act, trajs_type, has_flags[..., None]], axis=-1)
+    actors = np.transpose(act_feat, (0, 2, 1))[..., 2:].astype(np.float32)
+
+    city_l_ctrs = parsed["city_lane_ctrs"]
+    city_l_vecs = parsed["city_lane_vecs"]
+    if len(city_l_ctrs) > 0:
+        lane_ctrs = (city_l_ctrs - orig_seq) @ rot_seq
+        lane_vecs = city_l_vecs @ rot_seq
+    else:
+        lane_ctrs = np.zeros((0, 2), dtype=np.float64)
+        lane_vecs = np.zeros((0, 2), dtype=np.float64)
+
+    return {
+        "tc": int(tc),
+        "actors": actors,
+        "trajs_tid": kept_tids,
+        "trajs_ctrs": trajs_ctrs,
+        "trajs_vecs": trajs_vecs,
+        "lane_ctrs": lane_ctrs,
+        "lane_vecs": lane_vecs,
+        "orig_seq": orig_seq,
+        "rot_seq": rot_seq,
+        "av_idx": av_idx,
+        "av_tc_xy": av_tc_xy,
+        "av_tc_heading": av_tc_heading,
+    }
+
+
+def _get_rpe_torch_batched(ctrs: torch.Tensor, vecs: torch.Tensor, radius: float = 100.0) -> torch.Tensor:
+    """Exact GPU float32 batched equivalent of `_get_rpe_numpy`: `(B, N, 2)` -> `(B, 5, N, N)`."""
+    v_pos = ctrs[:, None, :, :] - ctrs[:, :, None, :]  # (B, N, N, 2)
+    d_pos = torch.linalg.norm(v_pos, dim=-1) * (2.0 / float(radius))
+    v1 = vecs[:, None, :, :]
+    v2 = vecs[:, :, None, :]
+    v1_n = torch.linalg.norm(v1, dim=-1)
+    v2_n = torch.linalg.norm(v2, dim=-1)
+    denom1 = v1_n * v2_n + 1e-10
+    cos_a1 = (v1[..., 0] * v2[..., 0] + v1[..., 1] * v2[..., 1]) / denom1
+    sin_a1 = (v1[..., 0] * v2[..., 1] - v1[..., 1] * v2[..., 0]) / denom1
+
+    vp_n = torch.linalg.norm(v_pos, dim=-1)
+    denom2 = v1_n * vp_n + 1e-10
+    cos_a2 = (v1[..., 0] * v_pos[..., 0] + v1[..., 1] * v_pos[..., 1]) / denom2
+    sin_a2 = (v1[..., 0] * v_pos[..., 1] - v1[..., 1] * v_pos[..., 0]) / denom2
+    return torch.nan_to_num(torch.stack([cos_a1, sin_a1, cos_a2, sin_a2, d_pos], dim=1), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _batched_sft_fast(
+    fusion_net: Any,
+    nodes: torch.Tensor,
+    rpe_5: torch.Tensor,
+    pad_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Exact split-Linear + SDPA batched equivalent of SIMPL's `SymmetricFusionTransformer`."""
+    B, N, D = nodes.shape
+    if N <= 1:
+        return nodes
+    edge = fusion_net.proj_rpe_scene(rpe_5.permute(0, 2, 3, 1))
+    if not hasattr(fusion_net.fuse_scene, "fusion"):
+        # Fallback for mock/unit-test fuse_scene modules
+        outs = []
+        for b in range(B):
+            n_val = int((~pad_mask[b]).sum().item()) if pad_mask is not None else N
+            if n_val <= 1:
+                o_b = nodes[b, :n_val]
+            else:
+                o_b, _ = fusion_net.fuse_scene(nodes[b, :n_val], edge[b, :n_val, :n_val], None)
+                if o_b.ndim == 1:
+                    o_b = o_b.unsqueeze(0)
+            full_b = nodes.new_zeros((N, D))
+            full_b[:n_val] = o_b
+            outs.append(full_b)
+        return torch.stack(outs, dim=0)
+
+    x = nodes
+    for mod in fusion_net.fuse_scene.fusion:
+        lin_m = mod.proj_memory[0]
+        w_e, w_s, w_t = lin_m.weight.chunk(3, dim=1)
+        mem = F.linear(edge, w_e, lin_m.bias)
+        mem = mem + F.linear(x, w_s).unsqueeze(1) + F.linear(x, w_t).unsqueeze(2)
+        mem = mod.proj_memory[2](mod.proj_memory[1](mem))
+        if mod.update_edge:
+            edge = mod.norm_edge(edge + mod.proj_edge(mem))
+
+        mha = mod.multihead_attn
+        H = mha.num_heads
+        dh = D // H
+        w_q, w_k, w_v = mha.in_proj_weight.chunk(3, dim=0)
+        b_q, b_k, b_v = mha.in_proj_bias.chunk(3, dim=0)
+        q = F.linear(x, w_q, b_q).view(B, N, H, 1, dh)
+        mem_tj = mem.transpose(1, 2)
+        k = F.linear(mem_tj, w_k, b_k).view(B, N, N, H, dh).transpose(2, 3)
+        v = F.linear(mem_tj, w_v, b_v).view(B, N, N, H, dh).transpose(2, 3)
+
+        q_f = q.reshape(B * N, H, 1, dh)
+        k_f = k.reshape(B * N, H, N, dh)
+        v_f = v.reshape(B * N, H, N, dh)
+        am_f = None
+        if pad_mask is not None:
+            am_f = (~pad_mask)[:, None, None, None, :].expand(B, N, 1, 1, N).reshape(B * N, 1, 1, N)
+        out = F.scaled_dot_product_attention(q_f, k_f, v_f, attn_mask=am_f).reshape(B, N, D)
+        x_prime = F.linear(out, mha.out_proj.weight, mha.out_proj.bias)
+        x = mod.norm2(x + x_prime)
+        x = mod.norm3(x + mod._ff_block(x))
+    return x
+
+
+def _infer_one_scenario_sliding(
+    model: Any,
+    parsed: dict[str, Any],
+    tc_to_win_indices: dict[int, list[int]],
+    slots: np.ndarray,
+    trk_lut: dict[tuple[int, int], str],
+    row_idx: int,
+    *,
+    include_map: bool,
+    dev: torch.device,
+    use_fp16: bool,
+) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+    """Run batched SIMPL across all active `tc` of one scenario, returning per-window `(pred_city, probs, av_city, av_xy, av_h)`."""
+    tcs_sorted = sorted(tc_to_win_indices.keys())
+    slices = [
+        _slice_parsed_scenario_at_tc(
+            parsed,
+            tc,
+            {trk_lut[(row_idx, int(slots[wi]))] for wi in tc_to_win_indices[tc]},
+        )
+        for tc in tcs_sorted
+    ]
+    if not slices:
+        return {}
+
+    # 1. Encode lanes ONCE per scenario
+    lanes_np = parsed["lanes_local"]
+    has_lanes = include_map and (lanes_np.shape[0] > 0)
+    if has_lanes:
+        l_t = torch.from_numpy(lanes_np).to(dev, non_blocking=True)
+        l_emb = model.lane_net(l_t)
+        if l_emb.ndim == 1:
+            l_emb = l_emb.unsqueeze(0)
+        lane_proj = model.fusion_net.proj_lane(l_emb)  # (N_l, D)
+        n_l = int(lane_proj.shape[0])
+    else:
+        lane_proj = None
+        n_l = 0
+
+    # 2. Encode all actors across all timesteps of this scenario in one GPU call
+    a_counts = [int(s["actors"].shape[0]) for s in slices]
+    a_all_np = np.concatenate([s["actors"] for s in slices], axis=0)
+    a_emb = model.actor_net(torch.from_numpy(a_all_np).to(dev, non_blocking=True))
+    if a_emb.ndim == 1:
+        a_emb = a_emb.unsqueeze(0)
+    a_proj_all = model.fusion_net.proj_actor(a_emb)  # (sum N_a, D)
+    D = int(a_proj_all.shape[-1])
+    a_splits = torch.split(a_proj_all, a_counts, dim=0)
+
+    # 3. Dynamic VRAM-safe chunked batched SFT over timesteps of this scenario
+    n_max_a = max(a_counts)
+    Nmax = n_max_a + n_l
+    b_chunk = max(1, min(32, int(350_000 // max(Nmax * Nmax, 1))))
+
+    win_results: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = {}
+    for c0 in range(0, len(slices), b_chunk):
+        sub_s = slices[c0 : c0 + b_chunk]
+        sub_a = a_splits[c0 : c0 + b_chunk]
+        sub_na = a_counts[c0 : c0 + b_chunk]
+        B = len(sub_s)
+        N_blk = max(sub_na) + n_l
+
+        nodes = a_proj_all.new_zeros((B, N_blk, D))
+        ctrs = torch.zeros((B, N_blk, 2), dtype=torch.float32, device=dev)
+        vecs = torch.zeros((B, N_blk, 2), dtype=torch.float32, device=dev)
+        vecs[..., 0] = 1.0
+        pad_mask = torch.ones((B, N_blk), dtype=torch.bool, device=dev)
+
+        for b, (s_obj, ap, na) in enumerate(zip(sub_s, sub_a, sub_na)):
+            nodes[b, :na] = ap
+            ctrs[b, :na] = torch.from_numpy(s_obj["trajs_ctrs"].astype(np.float32)).to(dev, non_blocking=True)
+            vecs[b, :na] = torch.from_numpy(s_obj["trajs_vecs"].astype(np.float32)).to(dev, non_blocking=True)
+            if has_lanes and lane_proj is not None:
+                nodes[b, na : na + n_l] = lane_proj
+                ctrs[b, na : na + n_l] = torch.from_numpy(s_obj["lane_ctrs"].astype(np.float32)).to(dev, non_blocking=True)
+                vecs[b, na : na + n_l] = torch.from_numpy(s_obj["lane_vecs"].astype(np.float32)).to(dev, non_blocking=True)
+            pad_mask[b, : na + n_l] = False
+
+        rpe5 = _get_rpe_torch_batched(ctrs, vecs)
+        if use_fp16 and dev.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out_nodes = _batched_sft_fast(model.fusion_net, nodes, rpe5, pad_mask)
+            out_nodes = out_nodes.float()
+        else:
+            out_nodes = _batched_sft_fast(model.fusion_net, nodes, rpe5, pad_mask)
+
+        actor_idcs: list[torch.Tensor] = []
+        fused_list: list[torch.Tensor] = []
+        off = 0
+        for b, na in enumerate(sub_na):
+            fused_list.append(out_nodes[b, :na])
+            actor_idcs.append(torch.arange(off, off + na, dtype=torch.long, device=dev))
+            off += na
+        pred_out = model.pred_net(torch.cat(fused_list, dim=0), actor_idcs)
+        res_cls, res_reg = pred_out[0], pred_out[1]
+
+        for s_obj, cls_t, reg_t in zip(sub_s, res_cls, res_reg):
+            tc = int(s_obj["tc"])
+            cls_np = cls_t.detach().cpu().numpy().astype(np.float32)
+            reg_np = reg_t.detach().cpu().numpy()[:, :, :PRED_STEPS, :2]
+            tid_to_idx = {tid: idx for idx, tid in enumerate(s_obj["trajs_tid"])}
+            av_i = int(s_obj["av_idx"])
+
+            # Invert ONLY AV + target windows to save CPU time
+            needed = [av_i]
+            win_idx_pairs: list[tuple[int, int]] = []
+            for wi in tc_to_win_indices[tc]:
+                a_i = tid_to_idx.get(trk_lut[(row_idx, int(slots[wi]))])
+                if a_i is not None:
+                    win_idx_pairs.append((wi, a_i))
+                    if a_i not in needed:
+                        needed.append(a_i)
+            need_arr = np.asarray(needed, dtype=np.int64)
+            city_sub = invert_actor_trajs_to_city(
+                reg_np[need_arr],
+                s_obj["trajs_ctrs"][need_arr],
+                s_obj["trajs_vecs"][need_arr],
+                s_obj["orig_seq"],
+                s_obj["rot_seq"],
+            )
+            loc_map = {int(orig_i): j for j, orig_i in enumerate(needed)}
+            av_top1 = int(np.argmax(cls_np[av_i]))
+            av_traj = city_sub[loc_map[av_i], av_top1].astype(np.float64)
+            av_xy = s_obj["av_tc_xy"]
+            av_h = float(s_obj["av_tc_heading"])
+
+            for wi, a_i in win_idx_pairs:
+                win_results[wi] = (city_sub[loc_map[a_i]], cls_np[a_i].astype(np.float64), av_traj, av_xy, av_h)
+
+    return win_results
+
+
+def run_simpl_sliding_alarms_with_model(
+    model: Any,
+    av2_val_dir: Path,
+    cache_val_dir: Path,
+    alarm_val_dir: Path | None,
+    sehyun_dir: Path,
+    out_dir: Path,
+    *,
+    eval_timesteps: Sequence[int] = tuple(range(49, 110)),
+    map_mode: str = "both",
+    device: str = "cuda",
+    limit_seqs: int | None = None,
+    num_workers: int = 6,
+    chunk_scenes: int = 1000,
+    use_fp16: bool = True,
+) -> dict[str, Path]:
+    """Run resumable, scenario-batched sliding SIMPL inference over `tc=49..109` and score alarms on the fly."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
+    model = model.to(dev)
+    model.eval()
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    rows, tcs, slots, seq_lut, trk_lut = _load_target_windows_at_timesteps(
+        Path(cache_val_dir), alarm_val_dir, eval_timesteps, limit_seqs=limit_seqs
+    )
+    rel_xy = np.load(Path(cache_val_dir) / "rel_xy.npy", mmap_mode="r")
+    ego_pose = np.load(Path(cache_val_dir) / "ego_pose.npy", mmap_mode="r")
+    n_steps_cache = int(rel_xy.shape[2])
+    rules_mod = load_sehyun_modules(sehyun_dir)["rules"]
+
+    # Group window indices by row -> tc -> [w_idx, ...]
+    row_to_tc_wins: dict[int, dict[int, list[int]]] = {}
+    for wi in range(len(rows)):
+        r_i = int(rows[wi])
+        tc_i = int(tcs[wi])
+        row_to_tc_wins.setdefault(r_i, {}).setdefault(tc_i, []).append(wi)
+    unique_rows = sorted(row_to_tc_wins.keys())
+
+    modes_to_run = ("hdmap", "nomap") if map_mode == "both" else (map_mode,)
+    outputs: dict[str, Path] = {}
+    summary: dict[str, Any] = {
+        "n_windows": int(len(rows)),
+        "n_scenes": len(unique_rows),
+        "eval_timesteps": [int(eval_timesteps[0]), int(eval_timesteps[-1])],
+        "n_eval_timesteps": len(eval_timesteps),
+        "use_fp16": bool(use_fp16 and dev.type == "cuda"),
+        "device": str(dev),
+    }
+
+    for mode in modes_to_run:
+        include_map = mode == "hdmap"
+        part_dir = out_dir / f"parts_{mode}"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        t_mode0 = time.perf_counter()
+
+        part_paths: list[Path] = []
+        n_chunks = (len(unique_rows) + max(int(chunk_scenes), 1) - 1) // max(int(chunk_scenes), 1)
+        for ci in range(n_chunks):
+            part_p = part_dir / f"part_{ci:04d}.npz"
+            part_paths.append(part_p)
+            if part_p.is_file():
+                continue
+
+            c_rows = unique_rows[ci * chunk_scenes : (ci + 1) * chunk_scenes]
+            chunk_win_ids: list[int] = []
+            for r_i in c_rows:
+                for w_list in row_to_tc_wins[r_i].values():
+                    chunk_win_ids.extend(w_list)
+            chunk_win_arr = np.asarray(chunk_win_ids, dtype=np.int64)
+            n_c = len(chunk_win_arr)
+            local_pos = {int(wi): idx for idx, wi in enumerate(chunk_win_arr)}
+
+            c_top1 = np.zeros(n_c, dtype=np.int8)
+            c_k6p = np.zeros(n_c, dtype=np.float32)
+            c_gtego = np.zeros(n_c, dtype=np.int8)
+            c_matched = np.zeros(n_c, dtype=bool)
+
+            def _load_one(r_i: int) -> tuple[int, dict[str, Any]]:
+                sid = seq_lut[r_i]
+                return r_i, _parse_scenario_once(Path(av2_val_dir) / sid, sid, include_map=include_map, n_steps=n_steps_cache)
+
+            with torch.no_grad(), ThreadPoolExecutor(max_workers=max(int(num_workers), 1)) as pool:
+                # Overlap CPU prefetch of next 16 scenarios with GPU inference of current 16
+                batch_slices = [c_rows[s0 : s0 + 16] for s0 in range(0, len(c_rows), 16)]
+                pending = [pool.submit(_load_one, r_i) for r_i in batch_slices[0]] if batch_slices else []
+                for bi in range(len(batch_slices)):
+                    loaded = [f.result() for f in pending]
+                    if bi + 1 < len(batch_slices):
+                        pending = [pool.submit(_load_one, r_i) for r_i in batch_slices[bi + 1]]
+                    else:
+                        pending = []
+                    for r_i, parsed in loaded:
+                        win_res = _infer_one_scenario_sliding(
+                            model, parsed, row_to_tc_wins[r_i], slots, trk_lut, r_i,
+                            include_map=include_map, dev=dev, use_fp16=use_fp16,
+                        )
+                        if not win_res:
+                            continue
+                        w_list = sorted(win_res.keys())
+                        m_w = len(w_list)
+                        past_xy = np.empty((m_w, OBS_STEPS, 2), dtype=np.float64)
+                        fut_causal = np.empty((m_w, 6, PRED_STEPS, 2), dtype=np.float64)
+                        fut_gt = np.empty((m_w, 6, PRED_STEPS, 2), dtype=np.float64)
+                        probs_m = np.empty((m_w, 6), dtype=np.float64)
+
+                        for j, wi in enumerate(w_list):
+                            tc_i = int(tcs[wi])
+                            sl_i = int(slots[wi])
+                            pc, pr, av_pc, av_xy, av_h = win_res[wi]
+                            past_xy[j] = rel_xy[r_i, sl_i, tc_i - (OBS_STEPS - 1) : tc_i + 1]
+                            fut_causal[j] = project_city_to_causal_av_ego_frame(pc, av_pc, av_xy, av_h)
+                            f_steps = np.minimum(tc_i + 1 + np.arange(PRED_STEPS), n_steps_cache - 1)
+                            fut_gt[j] = _city_to_gt_ego(pc, ego_pose[r_i, f_steps][None, :, :])
+                            probs_m[j] = pr
+
+                        t1_a, k6_p = _score_simpl_alarms_at_tc(past_xy, fut_causal, probs_m, rules_mod)
+                        gt_a, _ = _score_simpl_alarms_at_tc(past_xy, fut_gt, probs_m, rules_mod)
+                        for j, wi in enumerate(w_list):
+                            lp = local_pos[wi]
+                            c_top1[lp] = t1_a[j]
+                            c_k6p[lp] = float(k6_p[j])
+                            c_gtego[lp] = gt_a[j]
+                            c_matched[lp] = True
+
+            np.savez_compressed(
+                part_p,
+                row=rows[chunk_win_arr],
+                tc=tcs[chunk_win_arr],
+                slot=slots[chunk_win_arr],
+                top1_alarm=c_top1,
+                k6_prob=c_k6p,
+                top1_alarm_gtego=c_gtego,
+                matched=c_matched,
+            )
+            elapsed = time.perf_counter() - t_mode0
+            print(f"[SIMPL sliding {mode}] chunk {ci + 1}/{n_chunks} ({min((ci + 1) * chunk_scenes, len(unique_rows))}/{len(unique_rows)} scenes) done in {elapsed:.1f}s", flush=True)
+
+        # Concatenate all chunks into final compact npz
+        parts = [np.load(p) for p in part_paths]
+        final_npz = out_dir / f"simpl_sliding_{mode}.npz"
+        cat_matched = np.concatenate([p["matched"] for p in parts]) if parts else np.zeros(0, dtype=bool)
+        np.savez_compressed(
+            final_npz,
+            row=np.concatenate([p["row"] for p in parts]) if parts else np.zeros(0, dtype=np.int64),
+            tc=np.concatenate([p["tc"] for p in parts]) if parts else np.zeros(0, dtype=np.int64),
+            slot=np.concatenate([p["slot"] for p in parts]) if parts else np.zeros(0, dtype=np.int64),
+            top1_alarm=np.concatenate([p["top1_alarm"] for p in parts]) if parts else np.zeros(0, dtype=np.int8),
+            k6_prob=np.concatenate([p["k6_prob"] for p in parts]) if parts else np.zeros(0, dtype=np.float32),
+            top1_alarm_gtego=np.concatenate([p["top1_alarm_gtego"] for p in parts]) if parts else np.zeros(0, dtype=np.int8),
+            matched=cat_matched,
+        )
+        outputs[f"{mode}_npz"] = final_npz
+        summary[mode] = {
+            "wall_total_s": round(time.perf_counter() - t_mode0, 2),
+            "matched_windows": int(cat_matched.sum()),
+            "total_windows": int(len(cat_matched)),
+        }
+
+    sum_path = out_dir / "simpl_sliding_summary.json"
+    sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    outputs["summary_json"] = sum_path
+    return outputs
+
+
+def run_simpl_sliding_alarms(
+    av2_val_dir: Path,
+    cache_val_dir: Path,
+    ckpt_path: Path,
+    simpl_repo_dir: Path,
+    sehyun_dir: Path,
+    out_dir: Path,
+    *,
+    alarm_val_dir: Path | None = None,
+    eval_timesteps: Sequence[int] = tuple(range(49, 110)),
+    map_mode: str = "both",
+    device: str = "cuda",
+    limit_seqs: int | None = None,
+    num_workers: int = 6,
+    chunk_scenes: int = 1000,
+    use_fp16: bool = True,
+) -> dict[str, Path]:
+    """Load official SIMPL checkpoint and execute resumable sliding alarm inference over `eval_timesteps`."""
+    model = load_pretrained_simpl(simpl_repo_dir, ckpt_path, device=device)
+    return run_simpl_sliding_alarms_with_model(
+        model=model,
+        av2_val_dir=av2_val_dir,
+        cache_val_dir=cache_val_dir,
+        alarm_val_dir=alarm_val_dir,
+        sehyun_dir=sehyun_dir,
+        out_dir=out_dir,
+        eval_timesteps=eval_timesteps,
+        map_mode=map_mode,
+        device=device,
+        limit_seqs=limit_seqs,
+        num_workers=num_workers,
+        chunk_scenes=chunk_scenes,
+        use_fp16=use_fp16,
+    )
+
+
+def evaluate_simpl_sliding_benchmark(
+    hdmap_sliding_npz: Path,
+    nomap_sliding_npz: Path,
+    cache_val_dir: Path,
+    labels_val_csv: Path,
+    hardneg_val_csv: Path | None,
+    exclude_val_dir: Path | None,
+    sehyun_dir: Path,
+    baseline_alarms: dict[str, pd.DataFrame],
+    prob_models: dict[str, tuple[pd.DataFrame, float, bool]],
+    tables_dir: Path,
+    figures_dir: Path,
+    *,
+    past_v2_val_df: pd.DataFrame | None = None,
+    min_tc: int = 49,
+    min_t_cross: int = 50,
+    n_boot: int = 1000,
+) -> dict[str, Path]:
+    """Full event-level head-to-head on common `tc >= 49` / `t_cross >= 50` (159 main events) universe."""
+    tables_dir = Path(tables_dir)
+    figures_dir = Path(figures_dir)
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    hd = np.load(hdmap_sliding_npz)
+    nm = np.load(nomap_sliding_npz)
+    rows = hd["row"].astype(np.int64)
+    tcs = hd["tc"].astype(np.int64)
+    slots = hd["slot"].astype(np.int64)
+
+    rel_xy = np.load(Path(cache_val_dir) / "rel_xy.npy", mmap_mode="r")
+    valid = np.load(Path(cache_val_dir) / "valid.npy", mmap_mode="r")
+    seq_df = pd.read_parquet(Path(cache_val_dir) / "seq_ids.parquet")
+    trk_df = pd.read_parquet(Path(cache_val_dir) / "track_ids.parquet")
+    seq_lut = {int(r): normalize_id(s) for r, s in zip(seq_df["row"], seq_df["seq_id"])}
+    trk_lut = {(int(r), int(s)): normalize_id(t) for r, s, t in zip(trk_df["row"], trk_df["slot"], trk_df["track_id"])}
+
+    in_roi = roi_mask(
+        rel_xy[rows, slots, tcs, 0], rel_xy[rows, slots, tcs, 1], valid[rows, slots, tcs],
+        x_min=ROI_X_MIN, x_max=ROI_X_MAX, y_abs=ROI_Y_ABS,
+    )
+    key_df = pd.DataFrame({
+        "seq_id": [seq_lut[int(r)] for r in rows],
+        "track_id": [trk_lut[(int(r), int(s))] for r, s in zip(rows, slots)],
+        "timestep": tcs,
+    })
+
+    # Build temporary exclude directory adding t_cross < min_t_cross (e.g., < 50) for fair 5s-obs universe
+    with tempfile.TemporaryDirectory() as tmp_str:
+        fair_excl_dir = Path(tmp_str) / "excl_tc49"
+        fair_excl_dir.mkdir(parents=True, exist_ok=True)
+        excl_csv_list: list[Path] = []
+        if exclude_val_dir is not None and Path(exclude_val_dir).is_dir():
+            for p in sorted(Path(exclude_val_dir).glob("*.csv")):
+                dst = fair_excl_dir / p.name
+                dst.write_bytes(p.read_bytes())
+                excl_csv_list.append(dst)
+
+        # Merge t_cross < min_t_cross into `t_cross_44미만.csv` so `evaluate_model_subsets` applies it cleanly!
+        lbl_df = pd.read_csv(labels_val_csv, dtype={"seq_id": str, "track_id": str})
+        early_rows = lbl_df[pd.to_numeric(lbl_df["t_cross_idx"], errors="coerce") < int(min_t_cross)][["seq_id", "track_id"]].copy()
+        early_rows["seq_id"] = _normalize_series(early_rows["seq_id"]).astype(str)
+        early_rows["track_id"] = _normalize_series(early_rows["track_id"]).astype(str)
+        early_rows["reason"] = f"t_cross_lt_{min_t_cross}"
+        early_dst = fair_excl_dir / "t_cross_44미만.csv"
+        if early_dst.is_file():
+            prev_e = pd.read_csv(early_dst, dtype={"seq_id": str, "track_id": str})
+            early_merged = pd.concat([prev_e[["seq_id", "track_id", "reason"]], early_rows], ignore_index=True).drop_duplicates(["seq_id", "track_id"])
+        else:
+            early_merged = early_rows.drop_duplicates(["seq_id", "track_id"])
+            excl_csv_list.append(early_dst)
+        early_merged.to_csv(early_dst, index=False)
+
+        main_excl_list = [p for p in (fair_excl_dir / "t_cross_44미만.csv", fair_excl_dir / "track_fragment_라벨분.csv") if p.is_file()]
+
+        def _align_alarm(df_src: pd.DataFrame) -> pd.DataFrame:
+            sub = df_src[["seq_id", "track_id", "timestep", "alarm"]].copy()
+            sub["seq_id"] = _normalize_series(sub["seq_id"]).astype(str)
+            sub["track_id"] = _normalize_series(sub["track_id"]).astype(str)
+            sub["timestep"] = pd.to_numeric(sub["timestep"], errors="raise").astype(np.int64)
+            sub = sub[sub["timestep"] >= int(min_tc)]
+            m = key_df.merge(sub, on=["seq_id", "track_id", "timestep"], how="left", sort=False)
+            m["alarm"] = m["alarm"].fillna(0).astype(np.int8)
+            return m
+
+        def _align_prob(df_src: pd.DataFrame) -> pd.DataFrame:
+            sub = df_src[["seq_id", "track_id", "timestep", "prob"]].copy()
+            sub["seq_id"] = _normalize_series(sub["seq_id"]).astype(str)
+            sub["track_id"] = _normalize_series(sub["track_id"]).astype(str)
+            sub["timestep"] = pd.to_numeric(sub["timestep"], errors="raise").astype(np.int64)
+            sub = sub[sub["timestep"] >= int(min_tc)]
+            m = key_df.merge(sub, on=["seq_id", "track_id", "timestep"], how="left", sort=False)
+            m["prob"] = m["prob"].fillna(0.0).astype(np.float64)
+            return m
+
+        all_eval_rows: list[dict[str, Any]] = []
+        pr_curves: dict[str, pd.DataFrame] = {}
+        stat_alarm_map: dict[str, pd.DataFrame] = {}
+
+        def _score_one(name: str, a_df: pd.DataFrame, p_df: pd.DataFrame | None, plot_curve: bool = False) -> None:
+            r_list = evaluate_model_subsets(
+                name, a_df, p_df, Path(cache_val_dir), Path(labels_val_csv),
+                fair_excl_dir, hardneg_val_csv, Path(sehyun_dir),
+                with_ci=True, n_boot=int(n_boot), seed=42,
+            )
+            all_eval_rows.extend([r for r in r_list if r["subset"] in ("main", "straight", "curve")])
+            stat_alarm_map[name] = a_df
+            if plot_curve and p_df is not None:
+                c_df, _, _ = compute_episode_pr_curve(
+                    Path(labels_val_csv), p_df, main_excl_list, hardneg_val_csv, Path(sehyun_dir)
+                )
+                pr_curves[name] = c_df
+
+        # 1. Baseline binary models restricted to tc >= 49
+        for b_name, b_df in baseline_alarms.items():
+            _score_one(b_name, _align_alarm(b_df), None)
+
+        # 2. SIMPL No-Map & HD-Map sliding models
+        for mode_label, npz_obj, is_hd in (("SIMPL (No-Map)", nm, False), ("SIMPL (HD-Map)", hd, True)):
+            t1 = npz_obj["top1_alarm"].astype(np.int8)
+            k6 = npz_obj["k6_prob"].astype(np.float64)
+            gt_a = npz_obj["top1_alarm_gtego"].astype(np.int8)
+
+            _score_one(f"{mode_label} Top-1 + Rule", key_df.assign(alarm=t1), None)
+            _score_one(f"{mode_label} Top-1 + Rule + ROI", key_df.assign(alarm=(t1.astype(bool) & in_roi).astype(np.int8)), None)
+            _score_one(
+                f"{mode_label} K=6 Prob-Rule (p>=0.5)",
+                key_df.assign(alarm=(k6 >= 0.5).astype(np.int8)),
+                key_df.assign(prob=k6),
+                plot_curve=False,
+            )
+            _score_one(
+                f"{mode_label} K=6 Prob-Rule + ROI (p>=0.5)",
+                key_df.assign(alarm=((k6 >= 0.5) & in_roi).astype(np.int8)),
+                key_df.assign(prob=np.where(in_roi, k6, 0.0)),
+                plot_curve=True,
+            )
+            if is_hd:
+                _score_one(f"{mode_label} Top-1 + Rule (GT-Ego Ref)", key_df.assign(alarm=gt_a), None)
+
+        # 3. Map-free learned classifiers restricted to tc >= 49
+        for p_name, (p_src, th, inc_prob) in prob_models.items():
+            p_df = _align_prob(p_src)
+            a_df = p_df[["seq_id", "track_id", "timestep"]].assign(alarm=(p_df["prob"].to_numpy() >= float(th)).astype(np.int8))
+            _score_one(p_name, a_df, p_df if inc_prob else None, plot_curve=inc_prob)
+
+        # 4. Stationary-vehicle FP episodes on common tc >= 49 frames
+        stat_ep_map: dict[str, int] = {}
+        if past_v2_val_df is not None and "v_abs_10" in past_v2_val_df.columns:
+            p2_49 = past_v2_val_df[pd.to_numeric(past_v2_val_df["timestep"], errors="coerce") >= int(min_tc)].copy()
+            if not p2_49.empty:
+                st_df = audit_stationary_fp(stat_alarm_map, p2_49, Path(labels_val_csv), main_excl_list, Path(sehyun_dir))
+                stat_ep_map = dict(zip(st_df["model"].tolist(), st_df["stationary_fp_episodes"].astype(int).tolist()))
+
+    full_df = pd.DataFrame(all_eval_rows)
+    main_df = full_df[full_df["subset"] == "main"].copy().reset_index(drop=True)
+    if stat_ep_map:
+        main_df["stationary_fp_episodes_tc49"] = main_df["model"].map(stat_ep_map)
+    sc_df = full_df[full_df["subset"].isin(["straight", "curve"])].copy().reset_index(drop=True)
+
+    _write_table_pair(
+        main_df,
+        tables_dir / "opensource_sliding_event_comparison",
+        f"Event-Level Sliding Head-to-Head (tc>={min_tc}, t_cross>={min_t_cross} Common Universe)",
+    )
+    _write_table_pair(
+        sc_df,
+        tables_dir / "opensource_sliding_straight_curve",
+        f"Event-Level Sliding Straight vs Curve Breakdown (tc>={min_tc}, t_cross>={min_t_cross})",
+    )
+
+    # Event-level PR curve comparing SIMPL K=6 vs Map-free M5/M6 classifiers on common tc >= 49 universe
+    _use_korean_font()
+    fig, ax = plt.subplots(figsize=(8.5, 5.5))
+    colors = {
+        "SIMPL (No-Map) K=6 Prob-Rule + ROI (p>=0.5)": "#94a3b8",
+        "SIMPL (HD-Map) K=6 Prob-Rule + ROI (p>=0.5)": "#f59e0b",
+        "M5-v2 @ Op-HighRecall": "#0ea5e9",
+        "M6 (v1) @ Op-HighRecall": "#6366f1",
+        "M6-v2 @ Op-HighRecall": "#10b981",
+        "M6-v3 (Stack) @ Op-HighRecall": "#dc2626",
+    }
+    for label, cdf in pr_curves.items():
+        if cdf.empty:
+            continue
+        ax.plot(
+            cdf["event_recall"].to_numpy(),
+            cdf["event_precision"].to_numpy(),
+            lw=2.2 if "M6-v" in label else 1.8,
+            color=colors.get(label),
+            label=label.replace(" @ Op-HighRecall", "").replace(" (p>=0.5)", ""),
+        )
+    # Overlay discrete operating points (M3, Oracle, SIMPL Top-1)
+    for m_name, marker, col in (
+        ("M3 (E2 s0+Rule)", "s", "#475569"),
+        ("Oracle (GT+Rule)", "*", "#1e293b"),
+        ("SIMPL (No-Map) Top-1 + Rule + ROI", "^", "#64748b"),
+        ("SIMPL (HD-Map) Top-1 + Rule + ROI", "D", "#d97706"),
+    ):
+        sub = main_df[main_df["model"] == m_name]
+        if not sub.empty:
+            ax.scatter(
+                sub["event_recall"].iloc[0],
+                sub["event_precision"].iloc[0],
+                marker=marker, s=75, color=col, zorder=5, label=m_name,
+            )
+    ax.set_xlabel("Event Recall (t_cross >= 50)")
+    ax.set_ylabel("Event Precision")
+    ax.set_title(f"Event-Level Cut-In PR Curve: SIMPL Sliding vs Map-Free TSUM (tc>={min_tc})")
+    ax.set_xlim(0.0, 1.02)
+    ax.set_ylim(0.0, 1.02)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8, loc="upper right")
+    fig.text(0.01, 0.01, AV2_ATTRIBUTION, fontsize=8, color="#5c677d")
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig_path = figures_dir / "opensource_sliding_pr_curves.png"
+    fig.savefig(fig_path, dpi=150)
+    plt.close(fig)
+
+    return {
+        "event_csv": tables_dir / "opensource_sliding_event_comparison.csv",
+        "straight_curve_csv": tables_dir / "opensource_sliding_straight_curve.csv",
+        "pr_figure": fig_path,
     }

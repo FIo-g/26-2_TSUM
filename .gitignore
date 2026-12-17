@@ -33,3 +33,4 @@ webapp_bundle.json
 !results/figures/*.png
 !results/figures/cases/*.png
 !results/figures/cases_v2/*.png
+!results/figures/cases_v3/*.png

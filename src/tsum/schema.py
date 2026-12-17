@@ -90,6 +90,7 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "scripts/check_gpu_idle.sh",
         "scripts/run_pipeline.py",
         "scripts/run_m6_v2.py",
+        "scripts/run_m6_v3.py",
         "scripts/run_simpl_benchmark.py",
         "tests/test_schema.py",
         "tests/test_simpl_benchmark.py",
@@ -101,12 +102,14 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "src/tsum/models/m5_lgbm.py",
         "src/tsum/models/m6_stack.py",
         "src/tsum/models/m6_v2.py",
+        "src/tsum/models/m6_v3.py",
         "src/tsum/eval/metrics_adapter.py",
         "src/tsum/eval/pr_curve.py",
         "src/tsum/eval/operating_point.py",
         "src/tsum/eval/temporal_smooth.py",
         "tests/test_eval.py",
         "tests/test_m6_v2.py",
+        "tests/test_m6_v3.py",
         "results/tables/model_*.csv",
         "results/tables/model_*.md",
         "results/tables/stationary_fp_audit.*",
@@ -122,6 +125,7 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "tests/test_webapp_export.py",
         "results/figures/cases/",
         "results/figures/cases_v2/",
+        "results/figures/cases_v3/",
     ),
 }
 
@@ -306,6 +310,52 @@ def validate_dev_selection_lock_v2(data: dict[str, Any]) -> dict[str, Any]:
             or not (math.isfinite(float(a)) and math.isfinite(float(b)) and float(a) > 0.0)
         ):
             raise ValueError(f"Model '{m_key}' invalid platt params (need finite a > 0, b): {cal!r}")
+    return data
+
+
+def validate_dev_selection_lock_v3(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate frozen `dev_selection_lock_v3.json` contract before `val_freeze_v3`."""
+    if not isinstance(data, dict):
+        raise ValueError("dev_selection_lock_v3 must be a JSON object")
+    req_top = ("target_high_recall", "dev_m3_recall", "v2_m6_dev_pr_auc", "promotion_passed", "models")
+    missing = [k for k in req_top if k not in data]
+    if missing:
+        raise ValueError(f"dev_selection_lock_v3 missing required keys: {missing}")
+    if not isinstance(data["promotion_passed"], bool):
+        raise ValueError(f"promotion_passed must be bool, got {data['promotion_passed']!r}")
+    for key, lo, hi in (("target_high_recall", 0.80, 1.0), ("dev_m3_recall", 0.0, 1.0), ("v2_m6_dev_pr_auc", 0.0, 1.0)):
+        val = data[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"Invalid {key}: {val!r}")
+        if not (lo <= float(val) <= hi):
+            raise ValueError(f"{key} out of [{lo}, {hi}]: {val!r}")
+    models = data["models"]
+    if not isinstance(models, dict) or not {"m6a_v2", "lgbm_v3", "hgb_v3", "m6_v3"}.issubset(models):
+        raise ValueError("dev_selection_lock_v3['models'] must include m6a_v2, lgbm_v3, hgb_v3, m6_v3")
+    for m_key, entry in models.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid entry for model '{m_key}'")
+        for req_k in ("dev_pr_auc_env", "dev_curve_pr_auc_env", "dev_lead_mean", "thresholds", "platt_calibrator"):
+            if req_k not in entry:
+                raise ValueError(f"Model '{m_key}' missing required key '{req_k}'")
+        th = entry["thresholds"]
+        if not isinstance(th, dict) or not {"op_high_recall", "op_balanced"}.issubset(th):
+            raise ValueError(f"Model '{m_key}' invalid thresholds: {th!r}")
+        for op_k in ("op_high_recall", "op_balanced"):
+            tv = th[op_k]
+            if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)):
+                raise ValueError(f"Model '{m_key}' invalid threshold {op_k}: {tv!r}")
+        cal = entry["platt_calibrator"]
+        a, b = cal.get("a"), cal.get("b")
+        if (
+            isinstance(a, bool) or isinstance(b, bool)
+            or not isinstance(a, (int, float)) or not isinstance(b, (int, float))
+            or not (math.isfinite(float(a)) and math.isfinite(float(b)) and float(a) > 0.0)
+        ):
+            raise ValueError(f"Model '{m_key}' invalid platt params: {cal!r}")
+    w = models["m6_v3"].get("stack_weights")
+    if not isinstance(w, dict) or not {"lgbm", "hgb", "mlp"}.issubset(w):
+        raise ValueError(f"m6_v3 missing stack_weights: {w!r}")
     return data
 
 

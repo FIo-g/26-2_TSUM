@@ -25,7 +25,9 @@ from tsum.models.m5_lgbm import _normalize_series  # noqa: E402
 from tsum.schema import KEY_COLS, OBS_STEPS, PRED_STEPS  # noqa: E402
 from tsum.sota.simpl_adapter import (  # noqa: E402
     evaluate_simpl_benchmark,
+    evaluate_simpl_sliding_benchmark,
     run_simpl_inference,
+    run_simpl_sliding_alarms,
 )
 
 
@@ -187,10 +189,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "results")
     parser.add_argument("--simpl-repo", type=Path, default=None)
     parser.add_argument("--ckpt", type=Path, default=None)
-    parser.add_argument("--eval-timesteps", default="49", help="Comma-separated timesteps (49 for Phase 1; 49..109 for Phase 2)")
+    parser.add_argument("--mode", default="tc49", choices=["tc49", "sliding", "both"], help="tc49 snapshot, sliding tc=49..109 event benchmark, or both")
+    parser.add_argument("--eval-timesteps", default="49", help="Comma-separated timesteps for tc49 mode (sliding mode uses 49..109)")
     parser.add_argument("--map-mode", default="both", choices=["both", "hdmap", "nomap"])
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=6)
+    parser.add_argument("--chunk-scenes", type=int, default=1000)
+    parser.add_argument("--n-boot", type=int, default=1000)
+    parser.add_argument("--no-fp16", action="store_true")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--limit-seqs", type=int, default=None)
     parser.add_argument("--skip-infer-if-exists", action="store_true")
@@ -233,71 +239,6 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = tsum_root / "sota" / "simpl" / ("smoke" if args.limit_seqs else "val_tc49")
     eval_ts = tuple(int(x.strip()) for x in str(args.eval_timesteps).split(",") if x.strip())
 
-    hd_npz = out_dir / "simpl_hdmap_preds.npz"
-    nm_npz = out_dir / "simpl_nomap_preds.npz"
-    lat_json = out_dir / "simpl_latency.json"
-
-    if not (args.skip_infer_if_exists and hd_npz.is_file() and nm_npz.is_file() and lat_json.is_file()):
-        if not args.skip_gpu_idle_check and args.device == "cuda":
-            res = subprocess.run(["bash", str(REPO_ROOT / "scripts" / "check_gpu_idle.sh")], capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"GPU idle check failed: {res.stderr or res.stdout}")
-        inf = run_simpl_inference(
-            av2_val_dir=av2_val_dir,
-            cache_val_dir=cache_val_dir,
-            ckpt_path=ckpt_path,
-            simpl_repo_dir=simpl_repo,
-            out_dir=out_dir,
-            alarm_val_dir=alarm_val_dir,
-            eval_timesteps=eval_ts,
-            map_mode=args.map_mode,
-            batch_size=int(args.batch_size),
-            device=args.device,
-            limit_seqs=args.limit_seqs,
-            num_workers=int(args.num_workers),
-        )
-        hd_npz, nm_npz, lat_json = inf["hdmap_npz"], inf["nomap_npz"], inf["latency_json"]
-
-    # Load baseline binary alarms and v1/v2 probability models for tc=49 comparison
-    baseline_alarms: dict[str, pd.DataFrame] = {}
-    for label, fname in (
-        ("M1 (Rule)", "alarm_m1.csv"),
-        ("M2 (CV+Rule)", "alarm_m2_cv.csv"),
-        ("M3 (E2 s0+Rule)", "alarm_m3_s0.csv"),
-        ("M3+ROI (E2 s0)", "alarm_m3_roi_s0.csv"),
-        ("Oracle (GT+Rule)", "alarm_oracle.csv"),
-    ):
-        p = next((tsum_root / sub / fname for sub in ("eval/val/m4", "eval/val") if (tsum_root / sub / fname).is_file()), None)
-        if p is not None:
-            df_b = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
-            baseline_alarms[label] = df_b[pd.to_numeric(df_b["timestep"], errors="coerce") == 49]
-
-    prob_models: dict[str, tuple[pd.DataFrame, float]] = {}
-    v1_lock_p = tsum_root / "eval" / "dev_selection_lock.json"
-    if v1_lock_p.is_file():
-        v1_lock = json.loads(v1_lock_p.read_text(encoding="utf-8"))
-        for disp, m_key, run_name in (("M5 (v1) @ HR", "m5", "m5"), ("M6 (v1) @ HR", v1_lock["selected_m6"], v1_lock["selected_m6"])):
-            pq = next(
-                (p for p in (tsum_root / "runs" / run_name / "pred_val_mean.parquet", tsum_root / "runs" / run_name / "pred_val.parquet") if p.is_file()),
-                None,
-            )
-            if pq is not None:
-                df_p = pd.read_parquet(pq)
-                prob_models[disp] = (df_p[df_p["timestep"] == 49], float(v1_lock["thresholds"][m_key]["op_high_recall"]))
-
-    v2_lock_p = tsum_root / "eval" / "dev_selection_lock_v2.json"
-    if v2_lock_p.is_file():
-        v2_lock = json.loads(v2_lock_p.read_text(encoding="utf-8"))
-        for disp, m_key, op_k in (
-            ("M5-v2 @ HR", "m5_v2", "op_high_recall"),
-            ("M6-v2 @ HR", "m6b_v2", "op_high_recall"),
-            ("M6-v2 @ Bal", "m6b_v2", "op_balanced"),
-        ):
-            pq = tsum_root / "runs" / m_key / "pred_val.parquet"
-            if pq.is_file() and m_key in v2_lock.get("models", {}):
-                df_p = pd.read_parquet(pq)
-                prob_models[disp] = (df_p[df_p["timestep"] == 49], float(v2_lock["models"][m_key]["thresholds"][op_k]))
-
     val_labels = sehyun_dir / "labels_v0.3.1.csv"
     val_hardneg = _nfc_file(sehyun_dir, "어려운음성목록.csv")
     excl_dir = None
@@ -310,28 +251,127 @@ def main(argv: list[str] | None = None) -> int:
     frag_csv = _nfc_file(excl_dir, "track_fragment_라벨분.csv") if excl_dir else None
     main_excl = [p for p in (early_csv, frag_csv) if p is not None]
 
-    tsum_bench = _benchmark_tsum_system(cfg, tsum_root, cache_val_dir, device=args.device)
+    # Load baseline binary alarms (full val tables, sliced per mode)
+    baseline_full: dict[str, pd.DataFrame] = {}
+    for label, fname in (
+        ("M1 (Rule)", "alarm_m1.csv"),
+        ("M2 (CV+Rule)", "alarm_m2_cv.csv"),
+        ("M3 (E2 s0+Rule)", "alarm_m3_s0.csv"),
+        ("M3+ROI (E2 s0)", "alarm_m3_roi_s0.csv"),
+        ("Oracle (GT+Rule)", "alarm_oracle.csv"),
+    ):
+        p = next((tsum_root / sub / fname for sub in ("eval/val/m4", "eval/val") if (tsum_root / sub / fname).is_file()), None)
+        if p is not None:
+            baseline_full[label] = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
+
+    # Load v1, v2, and v3 probability models
+    prob_full: dict[str, tuple[pd.DataFrame, float, bool]] = {}
+    v1_lock_p = tsum_root / "eval" / "dev_selection_lock.json"
+    if v1_lock_p.is_file():
+        v1_lock = json.loads(v1_lock_p.read_text(encoding="utf-8"))
+        for disp, m_key, run_name in (("M5 (v1) @ HR", "m5", "m5"), ("M6 (v1) @ Op-HighRecall", v1_lock["selected_m6"], v1_lock["selected_m6"])):
+            pq = next(
+                (p for p in (tsum_root / "runs" / run_name / "pred_val_mean.parquet", tsum_root / "runs" / run_name / "pred_val.parquet") if p.is_file()),
+                None,
+            )
+            if pq is not None:
+                prob_full[disp] = (pd.read_parquet(pq), float(v1_lock["thresholds"][m_key]["op_high_recall"]), True)
+
+    v2_lock_p = tsum_root / "eval" / "dev_selection_lock_v2.json"
+    if v2_lock_p.is_file():
+        v2_lock = json.loads(v2_lock_p.read_text(encoding="utf-8"))
+        for disp, m_key, op_k, inc_p in (
+            ("M5-v2 @ Op-HighRecall", "m5_v2", "op_high_recall", True),
+            ("M6-v2 @ Op-HighRecall", "m6b_v2", "op_high_recall", True),
+            ("M6-v2 @ Op-Balanced", "m6b_v2", "op_balanced", False),
+        ):
+            pq = tsum_root / "runs" / m_key / "pred_val.parquet"
+            if pq.is_file() and m_key in v2_lock.get("models", {}):
+                prob_full[disp] = (pd.read_parquet(pq), float(v2_lock["models"][m_key]["thresholds"][op_k]), inc_p)
+
+    v3_lock_p = tsum_root / "eval" / "dev_selection_lock_v3.json"
+    if v3_lock_p.is_file():
+        v3_lock = json.loads(v3_lock_p.read_text(encoding="utf-8"))
+        for disp, m_key, op_k, inc_p in (
+            ("M6-v3 (Stack) @ Op-HighRecall", "m6_v3", "op_high_recall", True),
+            ("M6-v3 (Stack) @ Op-Balanced", "m6_v3", "op_balanced", False),
+        ):
+            pq = tsum_root / "runs" / m_key / "pred_val.parquet"
+            if pq.is_file() and m_key in v3_lock.get("models", {}):
+                prob_full[disp] = (pd.read_parquet(pq), float(v3_lock["models"][m_key]["thresholds"][op_k]), inc_p)
+
+    all_written: dict[str, Path] = {}
     target_tables = (out_dir / "tables") if args.limit_seqs else (results_dir / "tables")
     target_figs = (out_dir / "figures") if args.limit_seqs else (results_dir / "figures")
 
-    written = evaluate_simpl_benchmark(
-        hdmap_npz=hd_npz,
-        nomap_npz=nm_npz,
-        latency_json=lat_json,
-        cache_val_dir=cache_val_dir,
-        alarm_val_dir=alarm_val_dir,
-        labels_val_csv=val_labels,
-        hardneg_val_csv=val_hardneg,
-        exclude_val_csvs=main_excl,
-        sehyun_dir=sehyun_dir,
-        baseline_alarms=baseline_alarms,
-        prob_models=prob_models,
-        tables_dir=target_tables,
-        figures_dir=target_figs,
-        e2_seeds=tuple(int(s) for s in cfg.get("eval", {}).get("seeds", (0, 1, 2))),
-        tsum_system_bench=tsum_bench,
-    )
-    print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
+    if args.mode in ("tc49", "both"):
+        hd_npz = out_dir / "simpl_hdmap_preds.npz"
+        nm_npz = out_dir / "simpl_nomap_preds.npz"
+        lat_json = out_dir / "simpl_latency.json"
+        if not (args.skip_infer_if_exists and hd_npz.is_file() and nm_npz.is_file() and lat_json.is_file()):
+            if not args.skip_gpu_idle_check and args.device == "cuda":
+                res = subprocess.run(["bash", str(REPO_ROOT / "scripts" / "check_gpu_idle.sh")], capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"GPU idle check failed: {res.stderr or res.stdout}")
+            inf = run_simpl_inference(
+                av2_val_dir=av2_val_dir, cache_val_dir=cache_val_dir, ckpt_path=ckpt_path,
+                simpl_repo_dir=simpl_repo, out_dir=out_dir, alarm_val_dir=alarm_val_dir,
+                eval_timesteps=eval_ts, map_mode=args.map_mode, batch_size=int(args.batch_size),
+                device=args.device, limit_seqs=args.limit_seqs, num_workers=int(args.num_workers),
+            )
+            hd_npz, nm_npz, lat_json = inf["hdmap_npz"], inf["nomap_npz"], inf["latency_json"]
+
+        baseline_tc49 = {k: df[pd.to_numeric(df["timestep"], errors="coerce") == 49] for k, df in baseline_full.items()}
+        prob_tc49 = {k: (df[df["timestep"] == 49], th) for k, (df, th, _) in prob_full.items()}
+        tsum_bench = _benchmark_tsum_system(cfg, tsum_root, cache_val_dir, device=args.device)
+        all_written.update(
+            evaluate_simpl_benchmark(
+                hdmap_npz=hd_npz, nomap_npz=nm_npz, latency_json=lat_json,
+                cache_val_dir=cache_val_dir, alarm_val_dir=alarm_val_dir,
+                labels_val_csv=val_labels, hardneg_val_csv=val_hardneg,
+                exclude_val_csvs=main_excl, sehyun_dir=sehyun_dir,
+                baseline_alarms=baseline_tc49, prob_models=prob_tc49,
+                tables_dir=target_tables, figures_dir=target_figs,
+                e2_seeds=tuple(int(s) for s in cfg.get("eval", {}).get("seeds", (0, 1, 2))),
+                tsum_system_bench=tsum_bench,
+            )
+        )
+
+    if args.mode in ("sliding", "both"):
+        sl_dir = tsum_root / "sota" / "simpl" / ("smoke_sliding" if args.limit_seqs else "val_sliding")
+        hd_sl = sl_dir / "simpl_sliding_hdmap.npz"
+        nm_sl = sl_dir / "simpl_sliding_nomap.npz"
+        if not (args.skip_infer_if_exists and hd_sl.is_file() and nm_sl.is_file()):
+            if not args.skip_gpu_idle_check and args.device == "cuda":
+                res = subprocess.run(["bash", str(REPO_ROOT / "scripts" / "check_gpu_idle.sh")], capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"GPU idle check failed: {res.stderr or res.stdout}")
+            sl_inf = run_simpl_sliding_alarms(
+                av2_val_dir=av2_val_dir, cache_val_dir=cache_val_dir, ckpt_path=ckpt_path,
+                simpl_repo_dir=simpl_repo, sehyun_dir=sehyun_dir, out_dir=sl_dir,
+                alarm_val_dir=alarm_val_dir, eval_timesteps=tuple(range(49, 110)),
+                map_mode=args.map_mode, device=args.device, limit_seqs=args.limit_seqs,
+                num_workers=int(args.num_workers), chunk_scenes=int(args.chunk_scenes),
+                use_fp16=not bool(args.no_fp16),
+            )
+            hd_sl, nm_sl = sl_inf["hdmap_npz"], sl_inf["nomap_npz"]
+
+        sl_tables = (sl_dir / "tables") if args.limit_seqs else (results_dir / "tables")
+        sl_figs = (sl_dir / "figures") if args.limit_seqs else (results_dir / "figures")
+        p2_val_pq = tsum_root / "features" / "merged" / "val_features_v2.parquet"
+        p2_val_df = pd.read_parquet(p2_val_pq, columns=[*KEY_COLS, "v_abs_10"]) if p2_val_pq.is_file() else None
+        all_written.update(
+            evaluate_simpl_sliding_benchmark(
+                hdmap_sliding_npz=hd_sl, nomap_sliding_npz=nm_sl,
+                cache_val_dir=cache_val_dir, labels_val_csv=val_labels,
+                hardneg_val_csv=val_hardneg, exclude_val_dir=excl_dir,
+                sehyun_dir=sehyun_dir, baseline_alarms=baseline_full,
+                prob_models=prob_full, tables_dir=sl_tables, figures_dir=sl_figs,
+                past_v2_val_df=p2_val_df, n_boot=int(args.n_boot),
+            )
+        )
+
+    print(json.dumps({k: str(v) for k, v in all_written.items()}, indent=2))
     return 0
 
 
