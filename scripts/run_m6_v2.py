@@ -374,13 +374,19 @@ def _run_val_freeze_v2(
     main_excl = [p for p in (early_csv, frag_csv) if p is not None]
 
     curves_dict: dict[str, pd.DataFrame] = {}
-    v1_m5_pq = tsum_root / "runs" / "m5" / "pred_val.parquet"
-    v1_m6_pq = tsum_root / "runs" / "m6b" / "pred_val.parquet"
-    if v1_m5_pq.is_file():
+    v1_m5_pq = next(
+        (p for p in (tsum_root / "runs/m5/pred_val_mean.parquet", tsum_root / "runs/m5/pred_val.parquet") if p.is_file()),
+        None,
+    )
+    v1_m6_pq = next(
+        (p for p in (tsum_root / "runs/m6b/pred_val_mean.parquet", tsum_root / "runs/m6b/pred_val.parquet") if p.is_file()),
+        None,
+    )
+    if v1_m5_pq is not None:
         curves_dict["M5 (v1)"], _, _ = compute_episode_pr_curve(
             val_labels, _prob_to_full_val_df(base_keys, pd.read_parquet(v1_m5_pq)), main_excl, val_hardneg, sehyun_dir
         )
-    if v1_m6_pq.is_file():
+    if v1_m6_pq is not None:
         curves_dict["M6 (v1)"], _, _ = compute_episode_pr_curve(
             val_labels, _prob_to_full_val_df(base_keys, pd.read_parquet(v1_m6_pq)), main_excl, val_hardneg, sehyun_dir
         )
@@ -394,14 +400,14 @@ def _run_val_freeze_v2(
     figures_dir = results_dir / "figures"
     generate_final_tables_and_figures(combined_csv, curves_dict, tables_dir, figures_dir)
 
-    # Stationary-vehicle FP audit (M1, M3, M6 v1, M5-v2, M6-v2)
+    # Stationary-vehicle FP audit (M1, M2, M3, M6 v1, M5-v2, M6-v2)
     audit_alarms: dict[str, pd.DataFrame] = {}
     for label, fname in (("M1", "alarm_m1.csv"), ("M2 (CV)", "alarm_m2_cv.csv"), ("M3 (s0)", "alarm_m3_s0.csv")):
         p = _find_val_alarm_csv(tsum_root, fname)
         if p is not None:
             audit_alarms[label] = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
     v1_lock_path = tsum_root / "eval" / "dev_selection_lock.json"
-    if v1_m6_pq.is_file() and v1_lock_path.is_file():
+    if v1_m6_pq is not None and v1_lock_path.is_file():
         v1_lock = json.loads(v1_lock_path.read_text(encoding="utf-8"))
         sel_v1 = v1_lock["selected_m6"]
         th_v1 = float(v1_lock["thresholds"][sel_v1]["op_high_recall"])

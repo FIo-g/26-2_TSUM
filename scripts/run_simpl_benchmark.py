@@ -277,8 +277,11 @@ def main(argv: list[str] | None = None) -> int:
     if v1_lock_p.is_file():
         v1_lock = json.loads(v1_lock_p.read_text(encoding="utf-8"))
         for disp, m_key, run_name in (("M5 (v1) @ HR", "m5", "m5"), ("M6 (v1) @ HR", v1_lock["selected_m6"], v1_lock["selected_m6"])):
-            pq = tsum_root / "runs" / run_name / "pred_val.parquet"
-            if pq.is_file():
+            pq = next(
+                (p for p in (tsum_root / "runs" / run_name / "pred_val_mean.parquet", tsum_root / "runs" / run_name / "pred_val.parquet") if p.is_file()),
+                None,
+            )
+            if pq is not None:
                 df_p = pd.read_parquet(pq)
                 prob_models[disp] = (df_p[df_p["timestep"] == 49], float(v1_lock["thresholds"][m_key]["op_high_recall"]))
 
