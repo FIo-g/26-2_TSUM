@@ -62,6 +62,7 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
     "Track 2": (
         "src/tsum/features/curvature.py",
         "src/tsum/features/past_features.py",
+        "src/tsum/features/past_features_v2.py",
         "src/tsum/features/e2_features.py",
         "src/tsum/models/m4_rule.py",
         "src/tsum/models/m6_mlp.py",
@@ -80,22 +81,35 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "src/tsum/features/__init__.py",
         "src/tsum/models/__init__.py",
         "src/tsum/eval/__init__.py",
+        "src/tsum/sota/__init__.py",
+        "src/tsum/sota/simpl_adapter.py",
         "src/tsum/schema.py",
         "scripts/check_ownership.py",
         "scripts/setup_desktop_env.sh",
+        "scripts/setup_simpl_env.sh",
         "scripts/check_gpu_idle.sh",
         "scripts/run_pipeline.py",
+        "scripts/run_m6_v2.py",
+        "scripts/run_simpl_benchmark.py",
         "tests/test_schema.py",
+        "tests/test_simpl_benchmark.py",
+        "results/tables/opensource_*.csv",
+        "results/tables/opensource_*.md",
+        "results/figures/opensource_*",
     ),
     "Track 4": (
         "src/tsum/models/m5_lgbm.py",
         "src/tsum/models/m6_stack.py",
+        "src/tsum/models/m6_v2.py",
         "src/tsum/eval/metrics_adapter.py",
         "src/tsum/eval/pr_curve.py",
         "src/tsum/eval/operating_point.py",
+        "src/tsum/eval/temporal_smooth.py",
         "tests/test_eval.py",
+        "tests/test_m6_v2.py",
         "results/tables/model_*.csv",
         "results/tables/model_*.md",
+        "results/tables/stationary_fp_audit.*",
         "results/figures/pr_curves*",
         "results/figures/fp_comparison*",
     ),
@@ -107,6 +121,7 @@ TRACK_OWNERSHIP: dict[str, tuple[str, ...]] = {
         "webapp/style.css",
         "tests/test_webapp_export.py",
         "results/figures/cases/",
+        "results/figures/cases_v2/",
     ),
 }
 
@@ -129,6 +144,21 @@ PAST_FEATURE_COLS: tuple[str, ...] = (
     "lat_sign_reversed", "steps_since_reversal", "ttc_curv",
     "v_ego", "omega_ego", "kappa_ego", "obs_valid_count", "recent_gap_05",
 )
+
+PAST_V2_EXTRA_COLS: tuple[str, ...] = (
+    # Group 1: world-frame absolute speed, stationary cues, relative heading (6)
+    "v_abs_05", "v_abs_10", "v_abs_20",
+    "net_disp_world_10", "v_ratio_ego", "heading_toward_ego_sin",
+    # Group 2: map-free surrounding neighbor flow (8)
+    "nbr_count_moving", "nbr_same_side_count",
+    "nbr_med_vy_10", "nbr_med_vy_curv_10",
+    "target_vs_nbr_vy_app_10", "target_vs_nbr_vy_curv_app_10",
+    "nbr_med_rel_heading", "target_vs_nbr_heading_inward",
+    # Group 3: multi-scale causal ego curvature (3)
+    "kappa_ego_05", "kappa_ego_20", "dkappa_scale_diff",
+)
+
+PAST_V2_FEATURE_COLS: tuple[str, ...] = (*PAST_FEATURE_COLS, *PAST_V2_EXTRA_COLS)
 
 E2_FEATURE_COLS: tuple[str, ...] = (
     "min_abs_y_curv_pred", "min_dist_to_bound_pred", "t_cross_pred", "x_at_cross_pred",
@@ -223,6 +253,59 @@ def validate_dev_selection_lock(data: dict[str, Any]) -> dict[str, Any]:
             or not (math.isfinite(float(a)) and math.isfinite(float(b)) and float(a) > 0.0)
         ):
             raise ValueError(f"Invalid platt calibrator (requires finite a > 0, b) for '{m_key}': {cal!r}")
+    return data
+
+
+def validate_dev_selection_lock_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate frozen `dev_selection_lock_v2.json` contract before `val_freeze_v2`."""
+    if not isinstance(data, dict):
+        raise ValueError("dev_selection_lock_v2 must be a JSON object")
+    req_top = ("target_high_recall", "dev_m3_recall", "v1_m6_dev_pr_auc", "promotion_passed", "models")
+    missing = [k for k in req_top if k not in data]
+    if missing:
+        raise ValueError(f"dev_selection_lock_v2 missing required keys: {missing}")
+    if not isinstance(data["promotion_passed"], bool):
+        raise ValueError(f"promotion_passed must be bool, got {data['promotion_passed']!r}")
+    for key, lo, hi in (("target_high_recall", 0.80, 1.0), ("dev_m3_recall", 0.0, 1.0), ("v1_m6_dev_pr_auc", 0.0, 1.0)):
+        val = data[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"Invalid {key}: {val!r}")
+        if not (lo <= float(val) <= hi):
+            raise ValueError(f"{key} out of [{lo}, {hi}]: {val!r}")
+    models = data["models"]
+    if not isinstance(models, dict) or not {"m5_v2", "m6b_v2"}.issubset(models):
+        raise ValueError("dev_selection_lock_v2['models'] must include 'm5_v2' and 'm6b_v2'")
+    for m_key, entry in models.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid entry for model '{m_key}'")
+        for req_k in (
+            "regime", "num_leaves", "ema_alpha", "dev_pr_auc_env",
+            "dev_curve_pr_auc_env", "dev_lead_mean", "thresholds", "platt_calibrator",
+        ):
+            if req_k not in entry:
+                raise ValueError(f"Model '{m_key}' missing required key '{req_k}'")
+        if entry["regime"] not in {"A", "B"}:
+            raise ValueError(f"Model '{m_key}' invalid regime: {entry['regime']!r}")
+        alpha = entry["ema_alpha"]
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) <= 1.0):
+            raise ValueError(f"Model '{m_key}' invalid ema_alpha: {alpha!r}")
+        th = entry["thresholds"]
+        if not isinstance(th, dict) or not {"op_high_recall", "op_balanced"}.issubset(th):
+            raise ValueError(f"Model '{m_key}' invalid thresholds: {th!r}")
+        for op_k in ("op_high_recall", "op_balanced"):
+            tv = th[op_k]
+            if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)):
+                raise ValueError(f"Model '{m_key}' invalid threshold {op_k}: {tv!r}")
+        cal = entry["platt_calibrator"]
+        if not isinstance(cal, dict) or "a" not in cal or "b" not in cal:
+            raise ValueError(f"Model '{m_key}' invalid platt_calibrator: {cal!r}")
+        a, b = cal["a"], cal["b"]
+        if (
+            isinstance(a, bool) or isinstance(b, bool)
+            or not isinstance(a, (int, float)) or not isinstance(b, (int, float))
+            or not (math.isfinite(float(a)) and math.isfinite(float(b)) and float(a) > 0.0)
+        ):
+            raise ValueError(f"Model '{m_key}' invalid platt params (need finite a > 0, b): {cal!r}")
     return data
 
 

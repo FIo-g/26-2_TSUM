@@ -24,11 +24,11 @@
 - `scripts/check_ownership.py`
 - `src/tsum/schema.py` (공통 스키마 확장이 필요할 때는 Track 3와 합의하에 기본값 포함 하위 호환 추가만 허용)
 - `configs/default.yaml`, `pyproject.toml`, `.gitignore`
-- 동결된 패키지 마커: `src/tsum/__init__.py`, `src/tsum/labels/__init__.py`, `src/tsum/features/__init__.py`, `src/tsum/models/__init__.py`, `src/tsum/eval/__init__.py`
+- 동결된 패키지 마커: `src/tsum/__init__.py`, `src/tsum/labels/__init__.py`, `src/tsum/features/__init__.py`, `src/tsum/models/__init__.py`, `src/tsum/eval/__init__.py`, `src/tsum/sota/__init__.py`
 
 ### 오너 일괄 통합 예외 (Owner Full-Integration Mode)
 
-`2026-12-16` 실험 동결 전 최종 통합 마무리 기간에 한해 저장소 소유자 **김태형 (Track 3)** 은 `python scripts/check_ownership.py --member 김태형 --owner-integration` 모드로 Track 1~5 전 경로와 `docs/superpowers/`, `docs/final-presentation-briefing.md`를 일괄 수정·구현할 수 있다. 이 모드에서도 대용량 바이너리·데이터·임의 CSV·`*_bundle.json` 차단 규칙과 아래 Track 1~5 배타 소유 표 기록은 예외 없이 유지한다.
+`2026-12-21` 본선 발표 직전 최종 통합·SOTA 비교·`M6-v2` 마무리 기간에 한해 저장소 소유자 **김태형 (Track 3)** 은 `python scripts/check_ownership.py --member 김태형 --owner-integration` 모드로 Track 1~5 전 경로와 `docs/superpowers/`, `docs/final-presentation-briefing.md`를 일괄 수정·구현할 수 있다. 이 모드에서도 대용량 바이너리·데이터·임의 CSV·`*_bundle.json` 차단 규칙과 아래 Track 1~5 배타 소유 표 기록은 예외 없이 유지한다.
 
 ---
 
@@ -37,10 +37,10 @@
 | 트랙 | 담당 팀원 | 배타적 소유 경로 (수정 허용 범위) |
 |---|---|---|
 | **Track 1** | 권세현 | `src/tsum/labels/extract.py`, `src/tsum/labels/split.py`, `src/tsum/eval/error_taxonomy.py`, `tests/test_labels.py`, `results/tables/error_*.csv` |
-| **Track 2** | 김영진 | `src/tsum/features/curvature.py`, `src/tsum/features/past_features.py`, `src/tsum/features/e2_features.py`, `src/tsum/models/m4_rule.py`, `src/tsum/models/m6_mlp.py`, `tests/test_curvature.py`, `tests/test_past_features.py`, `tests/test_e2_features.py` |
-| **Track 3** | 김태형 | `AGENTS.md`, `CLAUDE.md`, `.gitignore`, `pyproject.toml`, `configs/default.yaml`, `src/tsum/__init__.py`, `src/tsum/labels/__init__.py`, `src/tsum/features/__init__.py`, `src/tsum/models/__init__.py`, `src/tsum/eval/__init__.py`, `src/tsum/schema.py`, `scripts/check_ownership.py`, `scripts/setup_desktop_env.sh`, `scripts/check_gpu_idle.sh`, `scripts/run_pipeline.py`, `tests/test_schema.py` |
-| **Track 4** | 오준수 | `src/tsum/models/m5_lgbm.py`, `src/tsum/models/m6_stack.py`, `src/tsum/eval/metrics_adapter.py`, `src/tsum/eval/pr_curve.py`, `src/tsum/eval/operating_point.py`, `tests/test_eval.py`, `results/tables/model_*.csv`, `results/tables/model_*.md`, `results/figures/pr_curves*`, `results/figures/fp_comparison*` |
-| **Track 5** | 이제원 | `src/tsum/webapp_export.py`, `src/tsum/eval/case_plots.py`, `webapp/index.html`, `webapp/app.js`, `webapp/style.css`, `tests/test_webapp_export.py`, `results/figures/cases/` |
+| **Track 2** | 김영진 | `src/tsum/features/curvature.py`, `src/tsum/features/past_features.py`, `src/tsum/features/past_features_v2.py`, `src/tsum/features/e2_features.py`, `src/tsum/models/m4_rule.py`, `src/tsum/models/m6_mlp.py`, `tests/test_curvature.py`, `tests/test_past_features.py`, `tests/test_e2_features.py` |
+| **Track 3** | 김태형 | `AGENTS.md`, `CLAUDE.md`, `.gitignore`, `pyproject.toml`, `configs/default.yaml`, `src/tsum/__init__.py`, `src/tsum/labels/__init__.py`, `src/tsum/features/__init__.py`, `src/tsum/models/__init__.py`, `src/tsum/eval/__init__.py`, `src/tsum/sota/__init__.py`, `src/tsum/sota/simpl_adapter.py`, `src/tsum/schema.py`, `scripts/check_ownership.py`, `scripts/setup_desktop_env.sh`, `scripts/setup_simpl_env.sh`, `scripts/check_gpu_idle.sh`, `scripts/run_pipeline.py`, `scripts/run_m6_v2.py`, `scripts/run_simpl_benchmark.py`, `tests/test_schema.py`, `tests/test_simpl_benchmark.py`, `results/tables/opensource_*.csv`, `results/tables/opensource_*.md`, `results/figures/opensource_*` |
+| **Track 4** | 오준수 | `src/tsum/models/m5_lgbm.py`, `src/tsum/models/m6_stack.py`, `src/tsum/models/m6_v2.py`, `src/tsum/eval/metrics_adapter.py`, `src/tsum/eval/pr_curve.py`, `src/tsum/eval/operating_point.py`, `src/tsum/eval/temporal_smooth.py`, `tests/test_eval.py`, `tests/test_m6_v2.py`, `results/tables/model_*.csv`, `results/tables/model_*.md`, `results/tables/stationary_fp_audit.*`, `results/figures/pr_curves*`, `results/figures/fp_comparison*` |
+| **Track 5** | 이제원 | `src/tsum/webapp_export.py`, `src/tsum/eval/case_plots.py`, `webapp/index.html`, `webapp/app.js`, `webapp/style.css`, `tests/test_webapp_export.py`, `results/figures/cases/`, `results/figures/cases_v2/` |
 
 ---
 
@@ -77,4 +77,4 @@
    - 시점 `tc`의 곡률 보정과 과거 특징 추출은 반드시 `ego_pose[:tc+1]` 및 관측 창만 참조한다.
 3. **데이터 라이선스 및 대용량 파일 차단**:
    - 모든 시각화·웹앱·보고서 산출물에 `Argoverse 2.0 데이터 © 2021 Argo AI, LLC, CC BY-NC-SA 4.0` 귀속 문구를 포함한다.
-   - `.npy`, `.npz`, `.parquet`, `.ckpt`, `.pkl`, `.txt`(가중치), `data/`, `tsum_data/`는 절대 커밋하지 않는다.
+   - `.npy`, `.npz`, `.parquet`, `.ckpt`, `.pkl`, `.pt`, `.pth`, `.tar`, `.txt`(가중치), `data/`, `tsum_data/`는 절대 커밋하지 않는다.

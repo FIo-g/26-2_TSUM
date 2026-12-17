@@ -823,3 +823,74 @@ def test_pipeline_mock_e2e_all_stages_and_lock_enforcement(tmp_path, monkeypatch
     assert "thresholds" in bundle["meta"]["models_info"]["M6"]
     assert set(bundle["meta"]["models_info"]["M6"]["thresholds"]) == {"high_recall", "balanced"}
 
+
+def test_past_v2_cols_lock_v2_and_tar_forbidden():
+    from tsum.schema import (
+        PAST_FEATURE_COLS,
+        PAST_V2_EXTRA_COLS,
+        PAST_V2_FEATURE_COLS,
+        validate_dev_selection_lock_v2,
+    )
+
+    assert len(PAST_V2_EXTRA_COLS) == 17
+    assert len(PAST_V2_FEATURE_COLS) == len(PAST_FEATURE_COLS) + 17 == 43
+    assert set(PAST_V2_EXTRA_COLS).isdisjoint(set(PAST_FEATURE_COLS))
+
+    valid_lock = {
+        "target_high_recall": 0.8136,
+        "dev_m3_recall": 0.8136,
+        "v1_m6_dev_pr_auc": 0.4277,
+        "promotion_passed": True,
+        "models": {
+            "m5_v2": {
+                "regime": "A",
+                "num_leaves": 31,
+                "ema_alpha": 1.0,
+                "dev_pr_auc_env": 0.41,
+                "dev_curve_pr_auc_env": 0.12,
+                "dev_lead_mean": 1.45,
+                "thresholds": {"op_high_recall": 0.7, "op_balanced": 0.9},
+                "platt_calibrator": {"a": 1.0, "b": -2.0},
+            },
+            "m6b_v2": {
+                "regime": "B",
+                "num_leaves": 31,
+                "ema_alpha": 0.6,
+                "dev_pr_auc_env": 0.45,
+                "dev_curve_pr_auc_env": 0.15,
+                "dev_lead_mean": 1.50,
+                "thresholds": {"op_high_recall": 0.65, "op_balanced": 0.92},
+                "platt_calibrator": {"a": 0.9, "b": -2.5},
+            },
+            "m6b_v2_no_oof": {
+                "regime": "A",
+                "num_leaves": 31,
+                "ema_alpha": 1.0,
+                "dev_pr_auc_env": 0.43,
+                "dev_curve_pr_auc_env": 0.13,
+                "dev_lead_mean": 1.48,
+                "thresholds": {"op_high_recall": 0.7, "op_balanced": 0.91},
+                "platt_calibrator": {"a": 0.95, "b": -2.2},
+            },
+        },
+    }
+    assert validate_dev_selection_lock_v2(valid_lock)["promotion_passed"] is True
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "AGENTS.md").read_bytes() == (root / "CLAUDE.md").read_bytes()
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts/check_ownership.py"),
+            "--member",
+            "김태형",
+            "--owner-integration",
+            "--paths",
+            "saved_models/simpl_av2_bezier_ckpt-fix.tar",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+
+

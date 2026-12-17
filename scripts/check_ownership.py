@@ -13,7 +13,7 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from tsum.schema import MEMBER_TO_TRACK, TRACK_OWNERSHIP
 
-_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth", ".txt", ".mp4"})
+_FORBIDDEN_SUFFIXES = frozenset({".npy", ".npz", ".parquet", ".ckpt", ".pkl", ".pt", ".pth", ".tar", ".txt", ".mp4"})
 _OWNER_MEMBER = "김태형"
 _OWNER_EXTRA_PATTERNS = ("docs/superpowers/", "docs/final-presentation-briefing.md")
 

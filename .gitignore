@@ -16,6 +16,7 @@ build/
 *.pkl
 *.pt
 *.pth
+*.tar
 *.txt
 *.csv
 *.mp4
@@ -31,3 +32,4 @@ webapp_bundle.json
 !results/tables/*.md
 !results/figures/*.png
 !results/figures/cases/*.png
+!results/figures/cases_v2/*.png
