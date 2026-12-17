@@ -259,7 +259,6 @@ def main(argv: list[str] | None = None) -> int:
         hd_npz, nm_npz, lat_json = inf["hdmap_npz"], inf["nomap_npz"], inf["latency_json"]
 
     # Load baseline binary alarms and v1/v2 probability models for tc=49 comparison
-    val_eval_dir = tsum_root / "eval" / "val"
     baseline_alarms: dict[str, pd.DataFrame] = {}
     for label, fname in (
         ("M1 (Rule)", "alarm_m1.csv"),
@@ -268,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
         ("M3+ROI (E2 s0)", "alarm_m3_roi_s0.csv"),
         ("Oracle (GT+Rule)", "alarm_oracle.csv"),
     ):
-        p = val_eval_dir / fname
-        if p.is_file():
+        p = next((tsum_root / sub / fname for sub in ("eval/val/m4", "eval/val") if (tsum_root / sub / fname).is_file()), None)
+        if p is not None:
             df_b = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
             baseline_alarms[label] = df_b[pd.to_numeric(df_b["timestep"], errors="coerce") == 49]
 

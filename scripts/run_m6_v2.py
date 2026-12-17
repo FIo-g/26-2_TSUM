@@ -268,11 +268,18 @@ def _prob_to_full_val_df(
     return merged
 
 
+def _find_val_alarm_csv(tsum_root: Path, filename: str) -> Path | None:
+    for sub in ("eval/val/m4", "eval/val"):
+        cand = tsum_root / sub / filename
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _load_full_val_keys(tsum_root: Path) -> pd.DataFrame:
-    val_eval_dir = tsum_root / "eval" / "val"
     for cand in ("alarm_m1.csv", "alarm_m3_s0.csv"):
-        p = val_eval_dir / cand
-        if p.is_file():
+        p = _find_val_alarm_csv(tsum_root, cand)
+        if p is not None:
             df = pd.read_csv(p, usecols=list(KEY_COLS), dtype={"seq_id": str, "track_id": str})
             df["seq_id"] = _normalize_series(df["seq_id"]).astype(str)
             df["track_id"] = _normalize_series(df["track_id"]).astype(str)
@@ -389,10 +396,9 @@ def _run_val_freeze_v2(
 
     # Stationary-vehicle FP audit (M1, M3, M6 v1, M5-v2, M6-v2)
     audit_alarms: dict[str, pd.DataFrame] = {}
-    val_eval_dir = tsum_root / "eval" / "val"
-    for label, fname in (("M1", "alarm_m1.csv"), ("M3 (s0)", "alarm_m3_s0.csv")):
-        p = val_eval_dir / fname
-        if p.is_file():
+    for label, fname in (("M1", "alarm_m1.csv"), ("M2 (CV)", "alarm_m2_cv.csv"), ("M3 (s0)", "alarm_m3_s0.csv")):
+        p = _find_val_alarm_csv(tsum_root, fname)
+        if p is not None:
             audit_alarms[label] = pd.read_csv(p, dtype={"seq_id": str, "track_id": str})
     v1_lock_path = tsum_root / "eval" / "dev_selection_lock.json"
     if v1_m6_pq.is_file() and v1_lock_path.is_file():
@@ -446,9 +452,12 @@ def _run_post_v2(
     excl_dir = paths["val_exclude_dir"]
     sehyun_dir = paths["sehyun_dir"]
 
-    val_eval_dir = tsum_root / "eval" / "val"
-    m1_df = pd.read_csv(val_eval_dir / "alarm_m1.csv", dtype={"seq_id": str, "track_id": str})
-    m3_df = pd.read_csv(val_eval_dir / "alarm_m3_s0.csv", dtype={"seq_id": str, "track_id": str})
+    m1_csv = _find_val_alarm_csv(tsum_root, "alarm_m1.csv")
+    m3_csv = _find_val_alarm_csv(tsum_root, "alarm_m3_s0.csv")
+    if m1_csv is None or m3_csv is None:
+        raise FileNotFoundError(f"Missing alarm_m1.csv or alarm_m3_s0.csv under {tsum_root / 'eval/val'}")
+    m1_df = pd.read_csv(m1_csv, dtype={"seq_id": str, "track_id": str})
+    m3_df = pd.read_csv(m3_csv, dtype={"seq_id": str, "track_id": str})
     base_keys = m1_df[list(KEY_COLS)].copy()
     base_keys["seq_id"] = _normalize_series(base_keys["seq_id"]).astype(str)
     base_keys["track_id"] = _normalize_series(base_keys["track_id"]).astype(str)
@@ -483,7 +492,7 @@ def _run_post_v2(
         val_shard,
         val_labels,
         val_hardneg,
-        val_eval_dir / "alarm_m3_s0.csv",
+        m3_csv,
         m6_alarm_csv,
         m6_prob_pq,
         post_v2_dir / "tables",
