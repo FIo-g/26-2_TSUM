@@ -1,6 +1,6 @@
 model,hd_map_required,min_obs_s,nn_params,gbdt_models,gpu_ms_scene_b1,gpu_ms_scene_b32,e2e_ms_scene_b1,main_event_coverage_pct,all_event_coverage_pct
 "SIMPL (HD-Map, 1 ckpt)",Yes,5.0,2646481,0,7.754,6.174,35.048,90.05,63.7
 "SIMPL (No-Map, 1 ckpt)",No (ablation),5.0,2646481,0,3.649,1.531,25.427,90.05,63.7
-"E2 (1-seed, No-Map)",No,2.0,1833084,0,1.001,0.803,2.001,100.0,100.0
-"M5-v2 (Past-Only LGBM, CPU-only)",No,2.0,0,3,0.0,0.0,14.833,100.0,100.0
-M6-v2 (Deployed: 3xE2 + 9xM6-A + 3xLGBM),No,2.0,5848317,3,3.503,2.51,18.335,100.0,100.0
+"E2 (1-seed, No-Map)",No,2.0,1833084,0,0.964,0.317,1.964,100.0,100.0
+"M5-v2 (Past-Only LGBM, CPU-only)",No,2.0,0,3,0.0,0.0,14.45,100.0,100.0
+M6-v2 (Deployed: 3xE2 + 9xM6-A + 3xLGBM),No,2.0,5848317,3,3.391,1.051,17.915,100.0,100.0

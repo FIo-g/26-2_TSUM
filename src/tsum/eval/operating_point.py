@@ -568,31 +568,36 @@ def generate_final_tables_and_figures(
     written.extend(_write_table_pair(sc_df, tables_dir / "model_straight_curve", "Straight vs Curve Breakdown"))
 
     pr_path = figures_dir / "pr_curves.png"
-    fig, ax = plt.subplots(figsize=(7.5, 5.2))
+    fig, ax = plt.subplots(figsize=(10.4, 5.8))
     for name, cdf in curves_dict.items():
         if cdf.empty:
             continue
         sub = cdf[np.isfinite(cdf["event_recall"]) & np.isfinite(cdf["false_alarms"])].sort_values("false_alarms")
         if not sub.empty:
             ax.plot(sub["false_alarms"], sub["event_recall"], lw=2.0, label=name)
+    max_op_fp = 0.0
     if not main_df.empty and {"model", "event_n_false_alarm_episodes", "event_recall"}.issubset(main_df.columns):
         pts = main_df[main_df["model"].isin([m for m in main_df["model"] if m not in curves_dict])]
         for row in pts.itertuples(index=False):
             if pd.notna(row.event_n_false_alarm_episodes) and pd.notna(row.event_recall):
+                fp_val = float(row.event_n_false_alarm_episodes)
+                max_op_fp = max(max_op_fp, fp_val)
                 ax.scatter(
-                    [float(row.event_n_false_alarm_episodes)],
+                    [fp_val],
                     [float(row.event_recall)],
-                    s=55,
+                    s=50,
                     zorder=5,
                     label=str(row.model),
                 )
     ax.set_xlabel("False Alarm Episodes")
     ax.set_ylabel("Event Recall")
+    if max_op_fp > 0:
+        ax.set_xlim(-200.0, max(3500.0, max_op_fp * 1.06))
     ax.set_ylim(0.0, 1.05)
     ax.set_title("Episode-Level Recall vs False Alarm Episodes")
     ax.grid(alpha=0.3)
     if ax.get_legend_handles_labels()[0]:
-        ax.legend(fontsize=8, loc="lower right")
+        ax.legend(fontsize=7.2, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
     fig.text(0.01, 0.01, AV2_ATTRIBUTION, fontsize=8, color="#5c677d")
     fig.tight_layout(rect=(0, 0.04, 1, 1))
     fig.savefig(pr_path, dpi=150)
@@ -600,16 +605,17 @@ def generate_final_tables_and_figures(
     written.append(pr_path)
 
     fp_path = figures_dir / "fp_comparison.png"
-    fig, ax = plt.subplots(figsize=(8.0, 4.8))
+    n_bars = len(main_df.dropna(subset=["event_n_false_alarm_episodes"])) if (not main_df.empty and "event_n_false_alarm_episodes" in main_df.columns) else 1
+    fig, ax = plt.subplots(figsize=(max(9.0, 0.54 * n_bars), 5.6))
     if not main_df.empty and {"model", "event_n_false_alarm_episodes"}.issubset(main_df.columns):
         plot_df = main_df.dropna(subset=["event_n_false_alarm_episodes"])
         x_pos = np.arange(len(plot_df))
         vals = plot_df["event_n_false_alarm_episodes"].to_numpy(dtype=np.float64)
         bars = ax.bar(x_pos, vals, color="#2b5c8f")
         ax.set_xticks(x_pos)
-        ax.set_xticklabels(plot_df["model"].astype(str).tolist(), rotation=20, ha="right")
+        ax.set_xticklabels(plot_df["model"].astype(str).tolist(), rotation=35, ha="right", fontsize=8)
         for bar, v in zip(bars, vals):
-            ax.text(bar.get_x() + bar.get_width() / 2.0, v, f"{int(round(v))}", ha="center", va="bottom", fontsize=8)
+            ax.text(bar.get_x() + bar.get_width() / 2.0, v, f"{int(round(v))}", ha="center", va="bottom", fontsize=7.5)
     ax.set_ylabel("False Alarm Episodes (Main)")
     ax.set_title("False Alarm Comparison Across Models")
     ax.grid(axis="y", alpha=0.3)
