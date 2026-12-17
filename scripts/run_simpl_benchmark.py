@@ -88,14 +88,11 @@ def _benchmark_tsum_system(
         e2_1_params = int(sum(p.numel() for p in e2_models[0].parameters()))
         m6_nn_params = int(sum(sum(p.numel() for p in m.parameters()) for m in e2_models))
 
-        # Count actual M6-A MLP params from saved checkpoints if present
-        m6a_dir = tsum_root / "runs" / "m6a"
-        m6a_ckpts = sorted(m6a_dir.glob("*.pt")) if m6a_dir.is_dir() else []
-        for cp in m6a_ckpts:
-            st = torch.load(cp, map_location="cpu", weights_only=False)
-            sd = st["state_dict"] if isinstance(st, dict) and "state_dict" in st else st
-            if isinstance(sd, dict):
-                m6_nn_params += sum(int(v.numel()) for v in sd.values() if torch.is_tensor(v))
+        # Count exact M6-A MLP ensemble params (3 seeds x 3 folds = 9 CutInMLP models)
+        from tsum.models.m6_mlp import CutInMLP
+        n_mlp = len(cfg.get("eval", {}).get("seeds", (0, 1, 2))) * int(cfg.get("eval", {}).get("n_folds", 3))
+        mlp_probe = CutInMLP(in_dim=26 + 16 + 192).to(dev).eval()
+        m6_nn_params += n_mlp * int(sum(p.numel() for p in mlp_probe.parameters()))
 
         k_nbr = 16
         bs_b1 = max(1, int(round(avg_actors_per_scene)))
