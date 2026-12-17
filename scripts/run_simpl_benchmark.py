@@ -101,23 +101,24 @@ def _benchmark_tsum_system(
         bs_b1 = max(1, int(round(avg_actors_per_scene)))
         bs_b32 = max(1, int(round(32 * avg_actors_per_scene)))
         with torch.no_grad():
-            def _make_dummy(bs: int):
-                return (
-                    torch.zeros((bs, k_nbr + 1, OBS_STEPS, 2), device=dev),
-                    torch.zeros((bs, k_nbr + 1), dtype=torch.bool, device=dev),
-                    torch.zeros((bs, k_nbr + 1, OBS_STEPS), dtype=torch.bool, device=dev),
-                    torch.zeros((bs, PRED_STEPS, 2), device=dev),
-                )
+            def _make_dummy(bs: int) -> dict[str, torch.Tensor]:
+                return {
+                    "obs_xy": torch.zeros((bs, k_nbr + 1, OBS_STEPS, 2), device=dev),
+                    "obs_valid": torch.ones((bs, k_nbr + 1, OBS_STEPS), dtype=torch.bool, device=dev),
+                    "time_pad": torch.zeros((bs, k_nbr + 1, OBS_STEPS), dtype=torch.bool, device=dev),
+                    "agent_pad": torch.zeros((bs, k_nbr + 1), dtype=torch.bool, device=dev),
+                    "cv": torch.zeros((bs, PRED_STEPS, 2), device=dev),
+                }
 
             inp1 = _make_dummy(bs_b1)
             inp32 = _make_dummy(bs_b32)
             for _ in range(5):
-                _ = e2_models[0](*inp1)
+                _ = e2_models[0].predict(inp1)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             t0 = time.perf_counter()
             for _ in range(50):
-                _ = e2_models[0](*inp1)
+                _ = e2_models[0].predict(inp1)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             e2_gpu_b1_ms = 1000.0 * (time.perf_counter() - t0) / 50.0
@@ -126,7 +127,7 @@ def _benchmark_tsum_system(
                 torch.cuda.synchronize(dev)
             t0 = time.perf_counter()
             for _ in range(10):
-                _ = e2_models[0](*inp32)
+                _ = e2_models[0].predict(inp32)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             e2_gpu_b32_ms = 1000.0 * (time.perf_counter() - t0) / (10.0 * 32.0)

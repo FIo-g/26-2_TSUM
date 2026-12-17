@@ -24,18 +24,22 @@ if [[ ! -d "$SIMPL_REPO/.git" ]]; then
   git clone --depth 1 https://github.com/HKUST-Aerial-Robotics/SIMPL.git "$SIMPL_REPO"
 fi
 
-# Apply 1-line Python 3.14 compatibility patch (`fractions.gcd` removed in Python 3.9+)
-"$SIMPL_VENV/bin/python" - "$SIMPL_REPO/simpl/simpl.py" <<'PY'
+# Apply Python 3.14 compatibility patches (`fractions.gcd` and removed `imp` module)
+"$SIMPL_VENV/bin/python" - "$SIMPL_REPO/simpl/simpl.py" "$SIMPL_REPO/utils/utils.py" <<'PY'
 from pathlib import Path
 import sys
 
-p = Path(sys.argv[1])
-text = p.read_text(encoding="utf-8")
+p_simpl = Path(sys.argv[1])
+text = p_simpl.read_text(encoding="utf-8")
 if "from fractions import gcd" in text:
-    p.write_text(text.replace("from fractions import gcd", "from math import gcd"), encoding="utf-8")
-    print(f"Patched math.gcd in {p}")
-else:
-    print(f"Already patched: {p}")
+    p_simpl.write_text(text.replace("from fractions import gcd", "from math import gcd"), encoding="utf-8")
+    print(f"Patched math.gcd in {p_simpl}")
+
+p_utils = Path(sys.argv[2])
+utext = p_utils.read_text(encoding="utf-8")
+if "import imp\n" in utext:
+    p_utils.write_text(utext.replace("import imp\n", "import types as imp  # Python 3.12+ compat\n"), encoding="utf-8")
+    print(f"Patched removed imp import in {p_utils}")
 PY
 
 CKPT="$SIMPL_REPO/saved_models/simpl_av2_bezier_ckpt-fix.tar"
