@@ -1,0 +1,116 @@
+{
+  "attribution": "Argoverse 2.0 데이터 © 2021 Argo AI, LLC, CC BY-NC-SA 4.0",
+  "noise_seed": 20261218,
+  "bootstrap_seed": 42,
+  "clean_vs_replay": {
+    "rows": 3461151,
+    "max_abs": 0.0022572796250627386,
+    "mean_abs": 1.8476265676235725e-09,
+    "changed": 16,
+    "op_high_recall_flips": 0,
+    "op_balanced_flips": 0,
+    "delta_auc": 0.0,
+    "changed_draws": []
+  },
+  "parity": {
+    "oof_fit": {
+      "rows": 5166790,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "changed": 0,
+      "ap": 0.20578568024193739,
+      "replay_ap": 0.20578568024193739,
+      "delta_ap": 0.0
+    },
+    "pred_dev": {
+      "rows": 1718909,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "changed": 0
+    },
+    "pred_val": {
+      "rows": 3461151,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "changed": 0,
+      "auc": 0.3207673858905627,
+      "replay_auc": 0.3207673858905627,
+      "delta_auc": 0.0
+    },
+    "epochs_match": true,
+    "m5_v2": {
+      "rows": 3461151,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "changed": 0,
+      "auc": 0.4191190495327721,
+      "replay_auc": 0.4191190495327721,
+      "delta_auc": 0.0
+    },
+    "m6b_v2": {
+      "rows": 3461151,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "changed": 0,
+      "auc": 0.46644994127528183,
+      "replay_auc": 0.46644994127528183,
+      "delta_auc": 0.0
+    },
+    "bit_identical": true
+  },
+  "control": {
+    "e2": 7.62939453125e-06,
+    "past": 0.0,
+    "m6a": 3.133044649277633e-05,
+    "emb_changed": 208,
+    "m1": 0,
+    "m3_s0": 0,
+    "m3_s1": 0,
+    "m3_s2": 0,
+    "m5_v2": 0.0,
+    "m6b_v2": 0.0022572796250627386
+  },
+  "conditions": {
+    "clean": [
+      0.0,
+      0.0
+    ],
+    "ar1": [
+      1.0,
+      0.95
+    ],
+    "ar05": [
+      0.5,
+      0.95
+    ],
+    "ar2": [
+      2.0,
+      0.95
+    ],
+    "iid1": [
+      1.0,
+      0.0
+    ],
+    "iid05": [
+      0.5,
+      0.0
+    ],
+    "iid2": [
+      2.0,
+      0.0
+    ]
+  },
+  "v2_thresholds": {
+    "m5_v2": {
+      "op_high_recall": 0.6859768272010913,
+      "op_balanced": 0.8706047373032544
+    },
+    "m6b_v2": {
+      "op_high_recall": 0.6806349606398538,
+      "op_balanced": 0.8784497384053805
+    }
+  },
+  "dev_lock_sha256": "d46794dc978687f1e50a313894e6c328e793a0f565e4e73bde67d129ab909d98",
+  "dev_v2_lock_sha256": "687c1598fac60f0cdda1d609bbcd109a2d693ba8657524299d5ae08fdd3fb5fe",
+  "source_m6a_sha256": "3d30c008bd16407fefce7f5660147774791d75b5084b37b6903be26daec595d7"
+}
